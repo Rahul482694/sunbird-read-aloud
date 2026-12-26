@@ -4,11 +4,15 @@ Read aloud: a Sunbird plugin that speaks a message from its long-press menu.
 
 ## Which file to install
 
-**Install `read-aloud-2.4.0.js`.** It is the newest build: the 2.2.0 press path, unchanged, with auto-read beside it.
+**Install `read-aloud-2.6.0.js`.** It is the newest build.
+
+https://rahul482694.github.io/sunbird-read-aloud/read-aloud-2.6.0.js
+
+`read-aloud-2.4.0.js` is the previous working build, if 2.6.0 misbehaves.
 
 https://rahul482694.github.io/sunbird-read-aloud/read-aloud-2.4.0.js
 
-`read-aloud.js` stays on **2.2.0** as the fallback. If 2.4.0 misbehaves, install this one instead and you are back to the version that works.
+`read-aloud.js` stays on **2.2.0** as the oldest fallback: the plain press path with nothing added.
 
 https://rahul482694.github.io/sunbird-read-aloud/read-aloud.js
 
