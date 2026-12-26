@@ -1,7 +1,7 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.2.0
+// @version 2.7.0
 // @author Rahul482694
-// @permissions hooks http
+// @permissions hooks http gateway
 // @platform android
 
 // Read aloud
@@ -31,6 +31,12 @@
   // so the player is left running that long instead of being torn down on the
   // final "finished", which is what made the ending sound cut off.
   const TAIL_MS = 900;
+  // How long past the spoken length the player is left alone, so a piece that
+  // has to be made again still gets its chance to start.
+  const COLD_MS = 3000;
+  // A later piece is already made when it is mounted, so it needs only a small
+  // margin past its spoken length.
+  const PIECE_TAIL_MS = 1200;
   const AID = "read-aloud-player";
   const SPEAK_PAGE = "https://rahul482694.github.io/sunbird-read-aloud/speak.html";
 
@@ -45,27 +51,14 @@
   const GOOD_MS = 10 * 60 * 1000;
   const CACHE_LIMIT = 60;
 
+  // Only the languages with a voice of their own behind them. English has
+  // three, because Google speaks each with a different accent; Hindi has one
+  // language and two voices, and the voices are in the Voice setting.
   const VOICES = [
-    { value: "en", label: "English" },
+    { value: "en", label: "English (US)" },
     { value: "en-GB", label: "English (UK)" },
     { value: "en-IN", label: "English (India)" },
     { value: "hi", label: "Hindi" },
-    { value: "bn", label: "Bengali" },
-    { value: "mr", label: "Marathi" },
-    { value: "ta", label: "Tamil" },
-    { value: "te", label: "Telugu" },
-    { value: "gu", label: "Gujarati" },
-    { value: "kn", label: "Kannada" },
-    { value: "ml", label: "Malayalam" },
-    { value: "pa", label: "Punjabi" },
-    { value: "ur", label: "Urdu" },
-    { value: "es", label: "Spanish" },
-    { value: "fr", label: "French" },
-    { value: "de", label: "German" },
-    { value: "ja", label: "Japanese" },
-    { value: "ru", label: "Russian" },
-    { value: "pt", label: "Portuguese" },
-    { value: "id", label: "Indonesian" },
   ];
 
   const SOT_VOICE = {
@@ -99,12 +92,13 @@
   ];
 
   const settings = phoenix.settings.define({
-    useEdge: {
+    autoRead: {
       type: "switch",
-      title: "Microsoft voice (Ava) for English",
-      description: "Off skips the Microsoft voice completely and reads English with Google's voice. Hindi is unaffected: it already uses Google",
-      default: true,
+      title: "Read new messages in the channel I have open",
+      description: "Only the channel on your screen. It follows you to another server, stays silent on the channel list, and never reads your own messages. Needs Sunbird v0.8.5 or newer",
+      default: false,
     },
+
     voice: {
       type: "select",
       title: "Language",
@@ -112,6 +106,7 @@
       options: VOICES,
       default: "en",
     },
+
     voiceEdge: {
       type: "select",
       title: "Voice",
@@ -119,6 +114,14 @@
       options: EDGE_VOICES,
       default: "auto",
     },
+
+    useEdge: {
+      type: "switch",
+      title: "Microsoft voice (Ava) for English",
+      description: "Off skips the Microsoft voice completely and reads English with Google's voice. Hindi is unaffected: it already uses Google",
+      default: true,
+    },
+
     speed: {
       type: "select",
       title: "Speed",
@@ -130,6 +133,7 @@
       ],
       default: "1",
     },
+
     who: {
       type: "switch",
       title: "Say who wrote it",
@@ -138,8 +142,216 @@
     },
   });
 
+  // A language that is no longer offered (Tamil, Urdu, anything dropped) falls
+  // back to English instead of leaving the plugin with a voice it cannot use.
+  if (VOICES.every((choice) => choice.value !== settings.voice)) {
+    try {
+      log("language " + settings.voice + " is no longer offered, back to English");
+    } catch {}
+    try {
+      settings.voice = "en";
+    } catch {}
+  }
+
   let speaking = null;
   let generation = 0;
+
+  // Auto-read, kept beside the press path rather than inside it: a press calls
+  // read() exactly as 2.2.0 does, and a watcher starts the next automatic read
+  // only once nothing is speaking.
+  let autoQueue = [];
+  const readIds = new Set();
+  // The relay makes one thing at a time and answers 429 to anything that
+  // overlaps, so audio is asked for through one queue: the next piece is
+  // requested while the current one plays, never at the same moment as it.
+  let asking = Promise.resolve();
+  function serial(task) {
+    const next = asking.then(task, task);
+    asking = next.catch(() => {});
+    return next;
+  }
+  // How many sentences ahead of playback are kept made. The relay is serial,
+  // so this does not make audio faster; it stops the reader waiting at the end
+  // of a message. The cap is what keeps a fifty-message burst from filling the
+  // relay with audio he may never hear.
+  const PREFETCH_PIECES = 8;
+  const inflight = new Map();
+
+  // One request per sentence, through the serial queue, shared by the player
+  // and the prefetcher, so the same sentence is never asked for twice.
+  function ensureAudio(part, state) {
+    const known = cache.get(part);
+    if (known) return Promise.resolve(known);
+    if (inflight.has(part)) return inflight.get(part);
+    const holder = state || { path: speaking ? speaking.path : null };
+    const done = serial(() => resolveUrl(part, holder, true))
+      .catch((err) => {
+        warn("piece: " + reason(err));
+        return null;
+      })
+      .then((url) => {
+        inflight.delete(part);
+        return url;
+      });
+    inflight.set(part, done);
+    return done;
+  }
+
+  function askPiece(state, index) {
+    if (state.urls[index]) return state.urls[index];
+    state.asked[index] = Date.now();
+    state.urls[index] = ensureAudio(state.parts[index], state);
+    return state.urls[index];
+  }
+
+  // Everything still to be spoken, in the order it will be spoken: what is
+  // playing now and its remaining sentences, then each queued message in turn.
+  function planAhead() {
+    const plan = [];
+    if (speaking) {
+      for (let i = speaking.index + 1; i < speaking.parts.length; i += 1) {
+        plan.push(speaking.parts[i]);
+      }
+    }
+    for (let i = 0; i < autoQueue.length; i += 1) {
+      const body = spoken(autoQueue[i]);
+      if (!body) continue;
+      const parts = pieces((lead(autoQueue[i]) + body).trim());
+      for (let j = 0; j < parts.length; j += 1) plan.push(parts[j]);
+    }
+    return plan;
+  }
+
+  // Keeps the next PREFETCH_PIECES sentences made, in playback order.
+  function prefetchNext() {
+    if (!speaking && !autoQueue.length) return;
+    const plan = planAhead();
+    let budget = PREFETCH_PIECES;
+    let ready = 0;
+    let made = 0;
+    for (let i = 0; i < plan.length && budget > 0; i += 1) {
+      const part = plan[i];
+      if (cache.has(part)) {
+        ready += 1;
+        continue;
+      }
+      if (inflight.has(part)) continue;
+      budget -= 1;
+      made += 1;
+      const started = Date.now();
+      ensureAudio(part).then((url) => {
+        if (url) log("prefetch made in " + (Date.now() - started) + " ms");
+      });
+    }
+    if (made) log("prefetch: " + ready + " ready, " + made + " to make");
+  }
+
+  let meId = null;
+  let alive = true;
+  let started = false;
+
+  function autoAdd(message) {
+    if (settings.autoRead !== true) return;
+    if (typeof phoenix.here !== "function") return;
+    let here = null;
+    try {
+      here = phoenix.here();
+    } catch (err) {
+      return;
+    }
+    if (!here || !here.channelId) return;
+    if (!message || message.channel_id !== here.channelId) return;
+    const me = here.userId || meId;
+    if (me && message.author && message.author.id === me) return;
+    if (!message.id || readIds.has(message.id)) return;
+    readIds.add(message.id);
+    if (readIds.size > 200) readIds.delete(readIds.values().next().value);
+    if (!spoken(message)) return;
+    // Nothing is dropped: every message is read, in the order it arrived, and
+    // the queue keeps draining after the channel goes quiet.
+    autoQueue.push(message);
+    log("queued, " + autoQueue.length + " waiting");
+    nudge();
+    prefetchNext();
+  }
+
+  // Still the channel he has open? Leaving it clears what is left, since those
+  // messages belong to a channel he is no longer looking at.
+  function stillOpen(message) {
+    if (typeof phoenix.here !== "function") return true;
+    try {
+      const here = phoenix.here();
+      return Boolean(here && here.channelId && message && here.channelId === message.channel_id);
+    } catch (err) {
+      return true;
+    }
+  }
+
+  function nudge() {
+    if (speaking || !autoQueue.length) return;
+    if (!stillOpen(autoQueue[0])) {
+      log("channel changed, clearing " + autoQueue.length + " waiting");
+      autoQueue = [];
+      return;
+    }
+    const next = autoQueue.shift();
+    read(next, true).catch((err) => warn("auto-read failed: " + reason(err)));
+  }
+
+  // One tiny request when the plugin loads, through the same queue as a read:
+  // it primes the relay's connection to the voice provider and its cache, and
+  // it is skipped if a read has already started, so it can never collide.
+  phoenix.sleep(1500).then(() => {
+    if (started || !alive) return;
+    serial(() => askFreeapi("Okay.")).catch(() => {});
+  });
+
+  (async () => {
+    while (alive) {
+      await phoenix.sleep(250);
+      if (!alive) continue;
+      nudge();
+    }
+  })();
+
+  // The channel on screen, watched so that switching channel, switching server
+  // or going back to the channel list cuts the audio at once, mid-word,
+  // instead of after the message that is playing.
+  let watching = null;
+
+  function openChannel() {
+    if (typeof phoenix.here !== "function") return null;
+    try {
+      const here = phoenix.here();
+      return here && here.channelId ? here.channelId : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function hardStop(reason) {
+    const had = speaking !== null || autoQueue.length > 0;
+    autoQueue = [];
+    inflight.clear();
+    stop();
+    if (had) log("stopped at once: " + reason + ", queue dropped");
+  }
+
+  (async () => {
+    while (alive) {
+      await phoenix.sleep(400);
+      if (!alive) continue;
+      const channel = openChannel();
+      if (watching === null) {
+        watching = channel;
+        continue;
+      }
+      if (channel !== watching) {
+        watching = channel;
+        hardStop(channel ? "moved to another channel" : "left the channel");
+      }
+    }
+  })();
 
   // path -> { ok: true|false, until: epoch ms }. Kept on disk, so a reload
   // does not pay for a refusal again.
@@ -251,19 +463,21 @@
 
   // Split at a sentence end, then at a comma, then at a space, so a piece
   // never breaks a word in half.
-  // One message goes to the relay as one request. The relay splits it into
-  // sentences itself and writes them into a single stream, so the player plays
-  // one continuous file and there is no gap between sentences. Only a message
-  // longer than the relay's limit is cut here.
-  const RELAY_MAX = 1900;
+  // One request per message, not per sentence. A single provider call costs
+  // the same whatever its length (2.1 to 6.5 s measured), so splitting a
+  // message into sentences multiplies the cost for no gain. The relay only
+  // splits text itself above 200 characters, so a piece is kept just under
+  // that: one request, one call, one continuous mp3, no join to hear.
+  const PIECE_MAX = 190;
+  const PIECE_MIN = 60;
 
   function pieces(text) {
     const out = [];
-    let rest = text.trim();
-    while (rest.length > RELAY_MAX) {
-      const window = rest.slice(0, RELAY_MAX + 1);
+    let rest = String(text || "").trim();
+    while (rest.length > PIECE_MAX) {
+      const window = rest.slice(0, PIECE_MAX + 1);
       let cut = window.lastIndexOf(" ");
-      if (cut < RELAY_MAX * 0.5) cut = RELAY_MAX;
+      if (cut < PIECE_MIN) cut = PIECE_MAX;
       out.push(rest.slice(0, cut).trim());
       rest = rest.slice(cut).trim();
     }
@@ -320,20 +534,41 @@
   // One HEAD tells us the phone can reach the relay at all; it costs a third of
   // a second and is remembered for a day. After that the player is handed the
   // address straight away and starts as soon as the relay has the first bytes.
+  // The relay makes the speech on its first GET and only then serves it, which
+  // took 4.4 s for a short line and 6 s for a longer one when measured, against
+  // a third of a second once it has the audio. A HEAD answers in 9 ms and makes
+  // nothing, so the player used to be handed an address that stayed silent
+  // while it was being made, and was torn down before the first byte arrived.
+  // So the audio is asked for here, and the player's own request comes back out
+  // of the relay's cache.
   async function askFreeapi(part) {
     const voice = edgeVoice();
     const key = "freeapi:" + voice;
     if (status(key) === "refused") throw new Error("voice resting");
-    if (status("relay") !== "good") {
-      const reply = await phoenix.fetch(relayUrl(part), { method: "HEAD" });
+    const url = relayUrl(part);
+    const started = Date.now();
+    for (let tries = 0; tries < 4; tries += 1) {
+      const reply = await phoenix.fetch(url);
+      if (reply.status === 429) {
+        // The relay makes one thing at a time and says "slow down" to a second
+        // request. That is not a refusal, and the voice must not change because
+        // of it: wait for the other one to finish and ask again.
+        log("relay busy (429), waiting 1 s and asking again, voice unchanged");
+        await phoenix.sleep(1000);
+        continue;
+      }
       if (!reply.ok) {
         remember("relay", false, REFUSED_MS);
         throw refused(reply.status);
       }
+      const bytes = reply.bytes ? reply.bytes() : null;
+      const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
+      if (size < 512) throw new Error("only " + size + " bytes");
       remember("relay", true, 24 * 60 * 60 * 1000);
-      log("relay reachable");
+      log("audio ready in " + (Date.now() - started) + " ms, " + size + " bytes");
+      return url;
     }
-    return relayUrl(part);
+    throw new Error("relay stayed busy");
   }
 
   // Google's own audio, checked once. A pass is remembered so later presses
@@ -446,7 +681,9 @@
       } catch (err) {
         last = name + ": " + reason(err);
         const status = err.status;
-        if (status) remember(name, false, status === 429 || status === 403 ? REFUSED_MS : 5 * 60 * 1000);
+        if (status && status !== 429) {
+          remember(name, false, status === 403 ? REFUSED_MS : 5 * 60 * 1000);
+        }
         warn("voice path " + last);
       }
     }
@@ -487,6 +724,7 @@
 
   function advance(state) {
     if (speaking !== state || state.dead) return;
+    state.lastEnd = Date.now();
     state.index += 1;
     if (state.index >= state.parts.length) {
       end(state);
@@ -508,18 +746,6 @@
     });
   }
 
-  // Every piece is asked for as soon as the first one is playing, not one at a
-  // time, so the gaps between sentences close up.
-  function fill(state) {
-    for (let index = 0; index < state.parts.length; index += 1) {
-      if (state.urls[index]) continue;
-      state.urls[index] = resolveUrl(state.parts[index], state, false).catch((err) => {
-        warn("piece " + (index + 1) + ": " + reason(err));
-        return null;
-      });
-    }
-  }
-
   async function play(state) {
     if (speaking !== state || state.dead) return;
     unmount(state);
@@ -529,6 +755,7 @@
     }
 
     const piece = state.index + 1;
+    const fromCache = cache.has(state.parts[state.index]);
     let url;
     try {
       url = await state.urls[state.index];
@@ -536,8 +763,13 @@
     } catch (err) {
       warn("no voice for piece " + piece + ": " + reason(err));
       finish(state);
-      toast("Voice host said " + reason(err));
-      openInBrowser(googleUrl(state.parts[state.index]));
+      // A press gets the browser as a last resort, as it always did. An
+      // automatic read only logs it: opening a browser per message would be
+      // worse than saying nothing.
+      if (!state.auto) {
+        toast("Voice host said " + reason(err));
+        openInBrowser(googleUrl(state.parts[state.index]));
+      }
       return;
     }
     if (speaking !== state || state.dead) return;
@@ -569,15 +801,26 @@
       return;
     }
 
+    const asked = state.asked[state.index] || state.tap;
+    const since = Date.now() - asked;
     if (state.index === 0) {
-      log("tap to sound: " + (Date.now() - state.tap) + " ms, piece 1/" + state.parts.length +
-        " from " + state.path);
+      log("piece 1 to sound: " + since + " ms" + (fromCache ? " (from cache)" : "") +
+        ", 1/" + state.parts.length + " from " + (state.path || "prefetch"));
     } else {
-      log("piece " + piece + "/" + state.parts.length + " from " + state.path);
+      const gap = state.lastEnd ? Date.now() - state.lastEnd : 0;
+      log("piece " + piece + " to sound: " + since + " ms, " + gap +
+        " ms after the last one ended, " + piece + "/" + state.parts.length +
+        " from " + (state.path || "prefetch"));
     }
 
-    fill(state);
-    const wait = estimate(state.parts[state.index]);
+    // The piece after this one is asked for now, while this one plays.
+    if (state.index + 1 < state.parts.length) askPiece(state, state.index + 1);
+    // And the message after this one, one sentence of it, so it can start the
+    // moment this message ends instead of paying a synthesis first.
+    prefetchNext();
+
+    const wait = estimate(state.parts[state.index]) +
+      (state.index === 0 ? COLD_MS : PIECE_TAIL_MS);
     phoenix.sleep(wait).then(() => advance(state));
   }
 
@@ -635,10 +878,10 @@
     return out;
   }
 
-  async function read(message) {
+  async function read(message, auto) {
     const body = spoken(message);
     if (!body) {
-      toast("Nothing in that message to read");
+      if (!auto) toast("Nothing in that message to read");
       return;
     }
     const text = (lead(message) + body).trim();
@@ -654,11 +897,15 @@
       urls: [],
       path: null,
       tap: tap,
+      asked: [],
+      lastEnd: 0,
+      auto: auto === true,
     };
     speaking = state;
 
     // The first piece starts now; the rest follow as soon as it is playing.
-    state.urls[0] = resolveUrl(state.parts[0], state, true);
+    started = true;
+    askPiece(state, 0);
     await play(state);
   }
 
@@ -674,9 +921,10 @@
 
   const removeRead = phoenix.ui.addMessageAction({
     label: "Read aloud",
-    icon: "res://ic_mana_chat_speak",
+    icon: "res://ic_mana_experimental_microphone_sparkle",
     priority: 10,
     onPress(ctx) {
+      autoQueue = [];
       read(ctx && ctx.message).catch((err) => warn("read failed: " + reason(err)));
     },
   });
@@ -689,13 +937,48 @@
       return speaking !== null;
     },
     onPress() {
+      autoQueue = [];
       stop();
       toast("Stopped");
     },
   });
 
+  let removeGateway = null;
+  try {
+    if (phoenix.gateway && phoenix.gateway.ready) {
+      phoenix.on(phoenix.gateway.ready, (payload) => {
+        const id = payload && payload.user && payload.user.id;
+        if (id) meId = id;
+      });
+    }
+    if (phoenix.gateway && phoenix.gateway.userUpdate) {
+      phoenix.on(phoenix.gateway.userUpdate, (user) => {
+        const id = user && user.id;
+        if (id) meId = id;
+      });
+    }
+    if (phoenix.gateway && phoenix.gateway.messageCreate) {
+      removeGateway = phoenix.on(phoenix.gateway.messageCreate, (message) => {
+        try {
+          autoAdd(message);
+        } catch (err) {
+          warn("auto-read check: " + reason(err));
+        }
+      });
+    } else {
+      warn("no messageCreate event in this build: auto-read stays off");
+    }
+  } catch (err) {
+    warn("no gateway events: " + reason(err));
+  }
+
   phoenix.onUnload(() => {
+    alive = false;
+    autoQueue = [];
     stop();
+    try {
+      if (removeGateway) removeGateway();
+    } catch {}
     try {
       removeRead();
     } catch {}
