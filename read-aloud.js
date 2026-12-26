@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.7.0
+// @version 1.8.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -10,14 +10,10 @@
 // Create Thread. Tapping it speaks the message through Discord's own player
 // view, so the sound comes out of the phone the same way a voice message does.
 //
-// Two engines, because they trade off differently:
-//   "discord" (default) plays the message inside Discord. The first voice is
-//     Edge's Ava, fetched through the relay on his own site; then Google's
-//     translate voice; then soundoftext, for when Google throttles the phone's
-//     address (it did: HTTP 429).
-//   "phone" opens a page that speaks with the phone's own text-to-speech, the
-//     same engine the Google Translate app uses, so it sounds like the app.
-//     It leaves Discord for a moment while it speaks.
+// One engine: the message plays inside Discord through Discord's own player.
+// The first voice is Edge's Ava, fetched through the relay on his own site;
+// then Google's translate voice; then soundoftext, for when Google throttles
+// the phone's address (it did: HTTP 429); then the browser as a last resort.
 //
 // Latency, which is most of what this version is about:
 //   - a host that refuses is remembered, with an expiry, so a press does not
@@ -102,21 +98,10 @@
   ];
 
   const settings = phoenix.settings.define({
-    engine: {
-      type: "select",
-      title: "Voice engine",
-      description:
-        "In Discord reads it without leaving the app. Phone voice sounds like the Google Translate app but opens your browser to speak",
-      options: [
-        { value: "discord", label: "In Discord" },
-        { value: "phone", label: "Phone voice (opens browser)" },
-      ],
-      default: "discord",
-    },
     voice: {
       type: "select",
       title: "Language",
-      description: "Which language it reads in",
+      description: "Which language the fallback voices read in. Ava reads whatever language the message is in, so a Hindi message is read in Hindi even when this says English",
       options: VOICES,
       default: "en",
     },
@@ -262,6 +247,17 @@
   function pieces(text) {
     const out = [];
     let rest = text.trim();
+    // The first piece is the first sentence on its own. A short first request
+    // comes back from the voice service much sooner, so sound starts sooner,
+    // and the rest is already being fetched while it speaks.
+    if (rest.length > 120) {
+      const head = rest.slice(0, 120);
+      const stop = head.search(/[.!?\u0964\u061F]\s/);
+      if (stop > 20) {
+        out.push(rest.slice(0, stop + 1).trim());
+        rest = rest.slice(stop + 1).trim();
+      }
+    }
     while (rest.length > CHUNK) {
       const window = rest.slice(0, CHUNK + 1);
       let cut = -1;
@@ -283,8 +279,21 @@
     return out.filter(Boolean);
   }
 
+  // Devanagari in the message means Hindi, whatever the setting says: Ava is
+  // multilingual, so the voice is right either way and only the fallbacks need
+  // telling.
+  function looksHindi(text) {
+    return /[\u0900-\u097F]/.test(text || "");
+  }
+
+  function langFor(text) {
+    const chosen = settings.voice || "en";
+    if (looksHindi(text) && chosen.indexOf("hi") !== 0) return "hi";
+    return chosen;
+  }
+
   function googleUrl(part) {
-    const voice = settings.voice || "en";
+    const voice = langFor(part);
     const speed = settings.speed || "1";
     return (
       "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob" +
@@ -300,8 +309,12 @@
     return err;
   }
 
-  function edgeVoice() {
-    return settings.voiceEdge || "voice-110";
+  const MULTILINGUAL = ["voice-110", "voice-166", "voice-165"];
+
+  function edgeVoice(text) {
+    const chosen = settings.voiceEdge || "voice-110";
+    if (looksHindi(text) && MULTILINGUAL.indexOf(chosen) < 0) return "voice-110";
+    return chosen;
   }
 
   // The relay answers with the mp3 at its own address. It is asked once before
@@ -309,40 +322,27 @@
   // instead of the player silently playing nothing; the player's own request
   // then comes out of the relay's cache.
   function relayUrl(part) {
-    return RELAY + "?t=" + RELAY_TOKEN + "&v=" + encodeURIComponent(edgeVoice()) +
+    return RELAY + "?t=" + RELAY_TOKEN + "&v=" + encodeURIComponent(edgeVoice(part)) +
       "&q=" + encodeURIComponent(part);
   }
 
-  async function relayOnce(part) {
-    const reply = await phoenix.fetch(relayUrl(part));
-    if (!reply.ok) throw refused(reply.status);
-    const bytes = reply.bytes ? reply.bytes() : null;
-    const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
-    if (size < 512) throw new Error("only " + size + " bytes");
-    return relayUrl(part);
-  }
-
+  // One HEAD tells us the phone can reach the relay at all; it costs a third of
+  // a second and is remembered for a day. After that the player is handed the
+  // address straight away and starts as soon as the relay has the first bytes.
   async function askFreeapi(part) {
-    const voice = edgeVoice();
+    const voice = edgeVoice(part);
     const key = "freeapi:" + voice;
     if (status(key) === "refused") throw new Error("voice resting");
-    try {
-      const url = await relayOnce(part);
-      remember(key, true, GOOD_MS);
-      log("relay voice " + voice);
-      return url;
-    } catch (first) {
-      log("relay retry: " + reason(first));
-      await phoenix.sleep(250);
-      try {
-        const url = await relayOnce(part);
-        remember(key, true, GOOD_MS);
-        return url;
-      } catch (err) {
-        remember(key, false, err.status === 429 || err.status === 403 ? REFUSED_MS : 10 * 60 * 1000);
-        throw err;
+    if (status("relay") !== "good") {
+      const reply = await phoenix.fetch(relayUrl(part), { method: "HEAD" });
+      if (!reply.ok) {
+        remember("relay", false, REFUSED_MS);
+        throw refused(reply.status);
       }
+      remember("relay", true, 24 * 60 * 60 * 1000);
+      log("relay reachable");
     }
+    return relayUrl(part);
   }
 
   // Google's own audio, checked once. A pass is remembered so later presses
@@ -643,16 +643,6 @@
     return out;
   }
 
-  function speakWithPhone(text) {
-    const url = SPEAK_PAGE + "#t=" + encodeURIComponent(base64(text)) + "&l=" +
-      encodeURIComponent(settings.voice || "en");
-    if (!openInBrowser(url)) {
-      toast("Could not open the browser");
-      return;
-    }
-    toast("Tap Play in the browser");
-  }
-
   async function read(message) {
     const body = spoken(message);
     if (!body) {
@@ -663,12 +653,6 @@
     const tap = Date.now();
 
     stop();
-
-    if ((settings.engine || "discord") === "phone") {
-      speakWithPhone(text);
-      log("tap to browser: " + (Date.now() - tap) + " ms");
-      return;
-    }
 
     const state = {
       parts: pieces(text),
