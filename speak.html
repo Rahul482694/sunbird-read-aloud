@@ -4,6 +4,7 @@
 <title>Read aloud</title>
 <style>
   :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
   body {
     margin: 0;
     min-height: 100vh;
@@ -13,14 +14,36 @@
     background: #111214;
     color: #e8e9ec;
     font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    padding: 24px;
-    box-sizing: border-box;
+    padding: 20px;
   }
   .card { max-width: 34rem; width: 100%; }
-  .label { color: #9aa0a8; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; }
-  #text { margin: 10px 0 22px; font-size: 17px; }
-  .row { display: flex; gap: 10px; }
-  button {
+  .label { color: #9aa0a8; font-size: 12px; letter-spacing: .1em; text-transform: uppercase; }
+  #text {
+    margin: 10px 0 20px;
+    font-size: 16px;
+    max-height: 30vh;
+    overflow: hidden;
+    color: #c9ccd2;
+  }
+  #play {
+    width: 100%;
+    padding: 22px 16px;
+    font: inherit;
+    font-size: 20px;
+    font-weight: 700;
+    color: #08110c;
+    background: #58d68d;
+    border: 0;
+    border-radius: 16px;
+  }
+  #play:active { background: #48c47b; }
+  #play.waiting { animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.03); }
+  }
+  .row { display: flex; gap: 10px; margin-top: 10px; }
+  .row button {
     flex: 1;
     padding: 14px 16px;
     font: inherit;
@@ -30,26 +53,32 @@
     border: 1px solid #34373d;
     border-radius: 12px;
   }
-  button:active { background: #31343a; }
-  #status { margin-top: 16px; color: #9aa0a8; font-size: 14px; min-height: 1.5em; }
+  #status { margin-top: 16px; font-size: 15px; color: #9aa0a8; min-height: 3em; }
+  #status.warn { color: #f5b041; }
+  #status.bad { color: #ec7063; }
 </style>
 
 <div class="card">
   <div class="label">Read aloud</div>
   <p id="text"></p>
+  <button id="play">▶ Play</button>
   <div class="row">
-    <button id="again">Read again</button>
+    <button id="again">From the start</button>
     <button id="stop">Stop</button>
   </div>
-  <div id="status">Starting…</div>
+  <div id="status">Loading…</div>
 </div>
 
 <script>
-  // The message is in the hash, so it never reaches a server: nothing about it
-  // is sent anywhere, and the page works with the phone offline.
+  // The message travels in the URL fragment, so it never reaches a server: no
+  // part of it is sent anywhere, and the page works offline.
   const params = new URLSearchParams(location.hash.slice(1));
   const encoded = params.get("t") || "";
   const language = params.get("l") || "en";
+
+  const textNode = document.getElementById("text");
+  const statusNode = document.getElementById("status");
+  const playButton = document.getElementById("play");
 
   function decodeBase64(text) {
     const binary = atob(text);
@@ -58,63 +87,178 @@
     return new TextDecoder("utf-8").decode(bytes);
   }
 
-  const text = encoded ? decodeBase64(encoded) : "";
-  const textNode = document.getElementById("text");
-  const statusNode = document.getElementById("status");
-  textNode.textContent = text;
+  function say(message, kind) {
+    statusNode.textContent = message;
+    statusNode.className = kind || "";
+  }
+
+  let text = "";
+  try {
+    text = encoded ? decodeBase64(encoded) : "";
+  } catch (err) {
+    text = "";
+  }
+  textNode.textContent = text.length > 400 ? text.slice(0, 400) + "…" : text;
 
   const synth = window.speechSynthesis;
-  let utterance = null;
+  let chunks = [];
+  let started = false;
+  let finishedChunks = 0;
+  let waitingForGesture = false;
+
+  // A long message is spoken as a queue of sentences: one utterance of several
+  // thousand characters stalls on some Android engines.
+  function split(value) {
+    const out = [];
+    let rest = value.trim();
+    while (rest.length > 220) {
+      const window = rest.slice(0, 221);
+      let cut = -1;
+      for (const pattern of [/[.!?…]["')\]]?\s/g, /[,;:]\s/g, /\s/g]) {
+        let match;
+        let last = -1;
+        pattern.lastIndex = 0;
+        while ((match = pattern.exec(window)) !== null) last = match.index + match[0].length;
+        if (last > 60) {
+          cut = last;
+          break;
+        }
+      }
+      if (cut <= 0) cut = 220;
+      out.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) out.push(rest);
+    return out.filter(Boolean);
+  }
 
   function pickVoice() {
-    if (!synth) return null;
     const voices = synth.getVoices() || [];
     const wanted = language.toLowerCase();
     const exact = voices.find((voice) => voice.lang && voice.lang.toLowerCase() === wanted);
-    if (exact) return exact;
+    if (exact) return { voice: exact, note: "" };
     const prefix = wanted.split("-")[0];
-    return voices.find((voice) => voice.lang && voice.lang.toLowerCase().startsWith(prefix)) || null;
+    const same = voices.find((voice) => voice.lang && voice.lang.toLowerCase().startsWith(prefix));
+    if (same) return { voice: same, note: "No " + language + " voice on this phone, using " + same.lang + ". " };
+    return { voice: null, note: voices.length ? "No " + language + " voice on this phone. " : "" };
   }
 
   function speak() {
     if (!synth) {
-      statusNode.textContent = "This browser cannot speak.";
+      say("This browser cannot speak. Open the link in Chrome.", "bad");
       return;
     }
+    if (!text) {
+      say("There was nothing to read.", "bad");
+      return;
+    }
+
     synth.cancel();
-    utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = language;
-    const voice = pickVoice();
-    if (voice) utterance.voice = voice;
-    utterance.onstart = () => { statusNode.textContent = "Reading…"; };
-    utterance.onend = () => { statusNode.textContent = "Done."; };
-    utterance.onerror = (event) => { statusNode.textContent = "Stopped (" + event.error + ")."; };
-    // Some Android builds start silent until the engine is ready.
-    synth.speak(utterance);
+    started = false;
+    finishedChunks = 0;
+    waitingForGesture = false;
+    playButton.classList.remove("waiting");
+
+    const picked = pickVoice();
+    chunks = split(text);
+
+    chunks.forEach((chunk, index) => {
+      const utterance = new SpeechSynthesisUtterance(chunk);
+      utterance.lang = language;
+      if (picked.voice) utterance.voice = picked.voice;
+      utterance.onstart = () => {
+        started = true;
+        waitingForGesture = false;
+        playButton.classList.remove("waiting");
+        playButton.textContent = "▶ Reading…";
+        say(picked.note + "Reading " + (index + 1) + " of " + chunks.length + "…");
+      };
+      utterance.onend = () => {
+        finishedChunks += 1;
+        if (finishedChunks >= chunks.length) {
+          playButton.textContent = "▶ Play again";
+          say("Done. " + picked.note);
+        }
+      };
+      utterance.onerror = (event) => {
+        const name = event && event.error ? event.error : "unknown";
+        if (name === "not-allowed" || name === "interrupted") {
+          askForTap(picked.note);
+        } else {
+          say("The phone's speech engine refused: " + name + ". " + picked.note, "bad");
+          playButton.textContent = "▶ Try again";
+        }
+      };
+      synth.speak(utterance);
+    });
+
+    // Chrome blocks speech that no tap asked for, so if nothing has started by
+    // now, ask for one. This is the normal path when Discord opens the page.
     setTimeout(() => {
-      if (synth.paused) synth.resume();
-    }, 250);
+      if (!started && synth.speaking === false) askForTap(picked.note);
+    }, 900);
   }
 
-  document.getElementById("again").addEventListener("click", speak);
+  function askForTap(note) {
+    if (started) return;
+    waitingForGesture = true;
+    playButton.classList.add("waiting");
+    playButton.textContent = "▶ Tap to read aloud";
+    say((note || "") + "Tap the green button to start.", "warn");
+  }
+
+  playButton.addEventListener("click", () => {
+    synth.cancel();
+    speak();
+  });
+  document.getElementById("again").addEventListener("click", () => {
+    synth.cancel();
+    speak();
+  });
   document.getElementById("stop").addEventListener("click", () => {
     synth.cancel();
-    statusNode.textContent = "Stopped.";
+    playButton.classList.remove("waiting");
+    playButton.textContent = "▶ Play";
+    say("Stopped.");
+  });
+
+  // A second message opens the same page with a new fragment: Chrome may only
+  // move the hash, so read it again instead of leaving the first one talking.
+  window.addEventListener("hashchange", () => {
+    const next = new URLSearchParams(location.hash.slice(1));
+    const raw = next.get("t") || "";
+    try {
+      text = raw ? decodeBase64(raw) : "";
+    } catch (err) {
+      text = "";
+    }
+    textNode.textContent = text.length > 400 ? text.slice(0, 400) + "…" : text;
+    if (synth) synth.cancel();
+    started = false;
+    speak();
   });
 
   if (!text) {
-    statusNode.textContent = "There was nothing to read.";
+    say("There was nothing to read.", "bad");
   } else if (!synth) {
-    statusNode.textContent = "This browser cannot speak. Try Chrome.";
-  } else {
-    // Voices load asynchronously on Android; wait a beat for them, then speak.
-    if (synth.getVoices && synth.getVoices().length === 0) {
-      let started = false;
-      const start = () => { if (!started) { started = true; speak(); } };
-      synth.addEventListener("voiceschanged", start, { once: true });
-      setTimeout(start, 400);
-    } else {
+    say("This browser cannot speak. Open the link in Chrome.", "bad");
+  } else if ((synth.getVoices() || []).length === 0) {
+    // Voices load a moment after the page on Android.
+    say("Getting the phone's voices…");
+    let fired = false;
+    const begin = () => {
+      if (fired) return;
+      fired = true;
+      if ((synth.getVoices() || []).length === 0) {
+        say("This phone has no speech engine, so nothing can be read. Install or update Google Text-to-Speech, then try again.", "bad");
+        playButton.textContent = "▶ Play";
+        return;
+      }
       speak();
-    }
+    };
+    synth.addEventListener("voiceschanged", begin, { once: true });
+    setTimeout(begin, 1200);
+  } else {
+    speak();
   }
 </script>

@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.4.0
+// @version 1.5.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -571,7 +571,7 @@
       toast("Could not open the browser");
       return;
     }
-    toast("Reading in your browser");
+    toast("Tap Play in the browser");
   }
 
   async function read(message) {
