@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.9.0
+// @version 1.9.1
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -262,6 +262,19 @@
     }
     if (rest) out.push(rest);
     return out.filter(Boolean);
+  }
+
+  // Devanagari in the message means Hindi, whatever the setting says: Ava is
+  // multilingual, so the voice is right either way and only the fallbacks need
+  // telling.
+  function looksHindi(text) {
+    return /[\u0900-\u097F]/.test(text || "");
+  }
+
+  function langFor(text) {
+    const chosen = settings.voice || "en";
+    if (looksHindi(text) && chosen.indexOf("hi") !== 0) return "hi";
+    return chosen;
   }
 
   function googleUrl(part) {
