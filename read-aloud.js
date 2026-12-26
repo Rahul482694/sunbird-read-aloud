@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.9.0
+// @version 2.10.0
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,11 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.10.0 asks the relay for a piece's length (prep=1) instead of the piece
+// itself: the clip is then downloaded once, by the player, instead of twice,
+// and its exact length in milliseconds times the timer that moves the reader
+// on. An older relay simply answers with the audio, which is handled too.
 //
 // 2.9.0 asks the relay for up to three pieces at the same moment, so a burst
 // is prepared three times faster than when each clip waited for the one
@@ -424,6 +429,9 @@
   // piece text -> mp3 URL, so pressing the same message twice is instant.
   const cache = new Map();
   const cachePath = new Map();
+  // piece text -> how long that piece actually is, in milliseconds, as the
+  // relay measured it. The character estimate is only a fallback now.
+  const speechMs = new Map();
 
   function log(text) {
     try {
@@ -605,7 +613,7 @@
     const url = relayUrl(part);
     const started = Date.now();
     for (let tries = 0; tries < 4; tries += 1) {
-      const reply = await phoenix.fetch(url);
+      const reply = await phoenix.fetch(url + "&prep=1");
       if (reply.status === 429) {
         // The relay makes one thing at a time and says "slow down" to a second
         // request. That is not a refusal, and the voice must not change because
@@ -620,6 +628,26 @@
       }
       const bytes = reply.bytes ? reply.bytes() : null;
       const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
+      // The relay answers {"bytes":N,"ms":M}. An older relay ignores prep and
+      // sends the audio itself, which still means the piece is ready.
+      if (size >= 2 && bytes[0] === 123) {
+        let info = null;
+        try {
+          let text = "";
+          for (let i = 0; i < bytes.length; i += 1) text += String.fromCharCode(bytes[i]);
+          info = JSON.parse(text);
+        } catch (err) {
+          info = null;
+        }
+        if (info && info.bytes) {
+          if (info.bytes < 512) throw new Error("only " + info.bytes + " bytes");
+          if (info.ms) speechMs.set(part, info.ms);
+          remember("relay", true, 24 * 60 * 60 * 1000);
+          log("audio ready in " + (Date.now() - started) + " ms, " + info.bytes +
+            " bytes, " + (info.ms || 0) + " ms of speech");
+          return url;
+        }
+      }
       if (size < 512) throw new Error("only " + size + " bytes");
       remember("relay", true, 24 * 60 * 60 * 1000);
       log("audio ready in " + (Date.now() - started) + " ms, " + size + " bytes");
@@ -880,7 +908,11 @@
     // moment this message ends instead of paying a synthesis first.
     prefetchNext();
 
-    const wait = estimate(state.parts[state.index]) +
+    // The relay's own measurement when we have one: the character estimate is
+    // about 1.3 s long on a short piece, which was dead air before the next
+    // piece started.
+    const known = speechMs.get(state.parts[state.index]) || 0;
+    const wait = (known || estimate(state.parts[state.index])) +
       (state.index === 0 ? COLD_MS : PIECE_TAIL_MS);
     const at = state.index;
     phoenix.sleep(wait).then(() => advance(state, at));
