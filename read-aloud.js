@@ -31,7 +31,7 @@
 (() => {
   const CHUNK = 180;
   const AID = "read-aloud-player";
-  const SPEAK_PAGE = "https://cdn.jsdelivr.net/gh/Rahul482694/sunbird-read-aloud@main/speak.html";
+  const SPEAK_PAGE = "https://rahul482694.github.io/sunbird-read-aloud/speak.html";
 
   // How long a refusal is honoured before that host is tried again.
   const REFUSED_MS = 30 * 60 * 1000;
