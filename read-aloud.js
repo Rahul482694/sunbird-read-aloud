@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.2.0
+// @version 1.3.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -10,18 +10,33 @@
 // Create Thread. Tapping it speaks the message through Discord's own player
 // view, so the sound comes out of the phone the same way a voice message does.
 //
-// Two voice paths, because Google's translate endpoint throttles hard per
-// address and a phone on mobile data sits behind a shared one:
-//   1. Google's translate voice, straight to the player. No middleman, but a
-//      429 on a throttled address.
-//   2. soundoftext, which synthesizes on its own server and hands back an mp3
-//      on its own CDN. Not affected by the phone's address at all.
-// The first piece is checked against path 1; if that host refuses, the whole
-// message is read through path 2 instead. Whichever worked is remembered.
+// Two engines, because they trade off differently:
+//   "discord" (default) plays the message inside Discord, using Google's
+//     translate voice, with soundoftext as the path for when Google throttles
+//     the phone's address (it did: HTTP 429).
+//   "phone" opens a page that speaks with the phone's own text-to-speech, the
+//     same engine the Google Translate app uses, so it sounds like the app.
+//     It leaves Discord for a moment while it speaks.
+//
+// Latency, which is most of what this version is about:
+//   - a host that refuses is remembered, with an expiry, so a press does not
+//     pay for the refusal again;
+//   - a host known to work is used with no check at all: the player is mounted
+//     on its URL straight away;
+//   - the fallback synthesis starts at the same time as the check rather than
+//     after it;
+//   - the remaining pieces are all fetched at once, and every piece is cached
+//     by its text, so a second press on the same message is instant.
 
 (() => {
   const CHUNK = 180;
   const AID = "read-aloud-player";
+  const SPEAK_PAGE = "https://cdn.jsdelivr.net/gh/Rahul482694/sunbird-read-aloud@main/speak.html";
+
+  // How long a refusal is honoured before that host is tried again.
+  const REFUSED_MS = 30 * 60 * 1000;
+  const GOOD_MS = 10 * 60 * 1000;
+  const CACHE_LIMIT = 60;
 
   const VOICES = [
     { value: "en", label: "English" },
@@ -46,9 +61,6 @@
     { value: "id", label: "Indonesian" },
   ];
 
-  // soundoftext names its voices by language and region, and only some of
-  // these exist there. A missing one simply means path 2 cannot help in that
-  // language, which the log says.
   const SOT_VOICE = {
     en: "en-US",
     "en-GB": "en-GB",
@@ -65,17 +77,28 @@
   };
 
   const settings = phoenix.settings.define({
+    engine: {
+      type: "select",
+      title: "Voice engine",
+      description:
+        "In Discord reads it without leaving the app. Phone voice sounds like the Google Translate app but opens your browser to speak",
+      options: [
+        { value: "discord", label: "In Discord" },
+        { value: "phone", label: "Phone voice (opens browser)" },
+      ],
+      default: "discord",
+    },
     voice: {
       type: "select",
-      title: "Voice",
-      description: "The language the voice reads in",
+      title: "Language",
+      description: "Which language it reads in",
       options: VOICES,
       default: "en",
     },
     speed: {
       type: "select",
       title: "Speed",
-      description: "How fast it reads. The second voice path ignores this",
+      description: "In Discord only; the phone voice uses the phone's own setting",
       options: [
         { value: "1", label: "Normal" },
         { value: "0.85", label: "A little slower" },
@@ -93,7 +116,20 @@
 
   let speaking = null;
   let generation = 0;
-  let provider = null;
+
+  // path -> { ok: true|false, until: epoch ms }. Kept on disk, so a reload
+  // does not pay for a refusal again.
+  const memory = (() => {
+    try {
+      const saved = phoenix.storage.get("paths");
+      return saved && typeof saved === "object" ? saved : {};
+    } catch {
+      return {};
+    }
+  })();
+
+  // piece text -> mp3 URL, so pressing the same message twice is instant.
+  const cache = new Map();
 
   function log(text) {
     try {
@@ -115,6 +151,36 @@
 
   function reason(err) {
     return String(err && err.message ? err.message : err);
+  }
+
+  function save() {
+    try {
+      phoenix.storage.set("paths", memory);
+    } catch {}
+  }
+
+  function status(path) {
+    const entry = memory[path];
+    if (!entry || !entry.until || entry.until < Date.now()) return "unknown";
+    return entry.ok ? "good" : "refused";
+  }
+
+  function remember(path, ok, ms) {
+    const earlier = memory[path] || {};
+    memory[path] = { ok: ok, until: Date.now() + ms, refusedOnce: !ok || earlier.refusedOnce === true };
+    save();
+  }
+
+  function forget(path) {
+    if (memory[path]) {
+      delete memory[path];
+      save();
+    }
+  }
+
+  function remember_url(part, url) {
+    cache.set(part, url);
+    while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
   }
 
   // The message as something worth saying out loud: no markdown, no mentions,
@@ -194,23 +260,28 @@
     );
   }
 
-  // Path 1. Asks for the audio and hands back the same URL for the player, so
-  // a refused request is known before anything is mounted. Only the first
-  // piece is asked twice; the rest go straight to the player.
-  async function fromGoogle(part, check) {
+  function refused(status) {
+    const err = new Error("HTTP " + status);
+    err.status = status;
+    return err;
+  }
+
+  // Google's own audio, checked once. A pass is remembered so later presses
+  // mount the player with no round trip at all.
+  async function askGoogle(part, check) {
     const url = googleUrl(part);
     if (!check || typeof phoenix.fetch !== "function") return url;
     const reply = await phoenix.fetch(url);
-    if (!reply.ok) throw new Error("HTTP " + reply.status);
+    if (!reply.ok) throw refused(reply.status);
     const bytes = reply.bytes ? reply.bytes() : null;
     const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
     if (size < 512) throw new Error("only " + size + " bytes");
     return url;
   }
 
-  // Path 2. soundoftext makes the audio on its own server and gives back an mp3
-  // on its own CDN, so the phone's own address is never the one being throttled.
-  async function fromSoundOfText(part) {
+  // soundoftext makes the audio on its own server and hands back an mp3 on its
+  // own CDN, so the phone's address is never the one being throttled.
+  async function askSoundOfText(part, cancel) {
     const voice = SOT_VOICE[settings.voice || "en"];
     if (!voice) throw new Error("no voice for " + (settings.voice || "en"));
     const made = await phoenix.fetch("https://api.soundoftext.com/sounds", {
@@ -218,14 +289,15 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ engine: "Google", data: { text: part, voice: voice } }),
     });
-    if (!made.ok) throw new Error("HTTP " + made.status);
+    if (!made.ok) throw refused(made.status);
     const answer = made.json();
     const id = answer && answer.id;
     if (!id) throw new Error("no id back");
     for (let tries = 0; tries < 8; tries += 1) {
       await phoenix.sleep(tries === 0 ? 600 : 400);
+      if (cancel && cancel.cancelled) throw new Error("cancelled");
       const reply = await phoenix.fetch("https://api.soundoftext.com/sounds/" + id);
-      if (!reply.ok) throw new Error("HTTP " + reply.status);
+      if (!reply.ok) throw refused(reply.status);
       const sound = reply.json();
       if (sound && sound.status === "Done" && sound.location) return String(sound.location);
       if (sound && sound.status === "Error") throw new Error(sound.message || "could not make it");
@@ -233,22 +305,73 @@
     throw new Error("not ready");
   }
 
-  // The mp3 for a piece, from the first voice path that answers. A path that
-  // worked stays chosen for the rest of this message and for later ones.
-  async function resolveUrl(part, state, check) {
-    const order = state.provider
-      ? [state.provider].concat(["google", "soundoftext"].filter((name) => name !== state.provider))
+  // The mp3 for one piece. Order: a path known to work, then the rest. A path
+  // that refused recently is skipped without a request, and the fallback starts
+  // in the same breath as the check rather than after it.
+  async function resolveUrl(part, state, first) {
+    const cached = cache.get(part);
+    if (cached) {
+      log("cached piece");
+      return cached;
+    }
+
+    const order = state.path
+      ? [state.path].concat(["google", "soundoftext"].filter((name) => name !== state.path))
       : ["google", "soundoftext"];
+    const usable = order.filter((name) => status(name) !== "refused");
+    const skipped = order.filter((name) => status(name) === "refused");
+    if (skipped.length) log("skipping " + skipped.join(", ") + " (refused recently)");
+
     let last = "";
-    for (const name of order) {
+    for (let i = 0; i < usable.length; i += 1) {
+      const name = usable[i];
+      const good = status(name) === "good";
       try {
-        const url = name === "google" ? await fromGoogle(part, check) : await fromSoundOfText(part);
-        if (provider !== name) log("voice path: " + name);
-        state.provider = name;
-        provider = name;
+        let url;
+        if (name === "google") {
+          if (good || !first) {
+            // Known to work, or a later piece on a path already proven: no check.
+            url = await askGoogle(part, false);
+          } else {
+            // Unknown. If this host has refused before, the fallback starts at
+            // the same time, so a refusal costs nothing extra; if it has never
+            // refused, it is asked on its own and nothing is wasted.
+            const suspect = memory.google && memory.google.refusedOnce === true;
+            const cancel = { cancelled: false };
+            const fallback =
+              suspect && usable.indexOf("soundoftext") >= 0 ? askSoundOfText(part, cancel) : null;
+            if (fallback) fallback.catch(() => {});
+            try {
+              url = await askGoogle(part, true);
+              remember("google", true, GOOD_MS);
+              // The fallback that was warming up is no longer needed.
+              cancel.cancelled = true;
+              if (fallback) fallback.catch(() => {});
+            } catch (err) {
+              const status = err.status;
+              remember("google", false, status === 429 || status === 403 ? REFUSED_MS : 5 * 60 * 1000);
+              if (fallback) {
+                url = await fallback;
+                remember("soundoftext", true, GOOD_MS);
+                state.path = "soundoftext";
+                remember_url(part, url);
+                return url;
+              }
+              throw err;
+            }
+          }
+        } else {
+          url = await askSoundOfText(part);
+          remember("soundoftext", true, GOOD_MS);
+        }
+        if (state.path !== name) log("voice path: " + name);
+        state.path = name;
+        remember_url(part, url);
         return url;
       } catch (err) {
         last = name + ": " + reason(err);
+        const status = err.status;
+        if (status) remember(name, false, status === 429 || status === 403 ? REFUSED_MS : 5 * 60 * 1000);
         warn("voice path " + last);
       }
     }
@@ -271,9 +394,6 @@
     }
   }
 
-  // QuickJS has no setTimeout; phoenix.sleep is the timer. Every wait and
-  // every event checks that its state is still the one speaking, so a stale
-  // one does nothing.
   function stop() {
     if (!speaking) return;
     const state = speaking;
@@ -287,6 +407,7 @@
     speaking = null;
     state.dead = true;
     unmount(state);
+    if (state.tap) log("finished after " + (Date.now() - state.tap) + " ms");
   }
 
   function advance(state) {
@@ -295,13 +416,16 @@
     play(state);
   }
 
-  // The mp3 for a piece, asked for once and kept while it is being fetched.
-  function urlFor(state, index) {
-    if (index >= state.parts.length) return Promise.resolve(null);
-    if (!state.urls[index]) {
-      state.urls[index] = resolveUrl(state.parts[index], state, index === 0);
+  // Every piece is asked for as soon as the first one is playing, not one at a
+  // time, so the gaps between sentences close up.
+  function fill(state) {
+    for (let index = 0; index < state.parts.length; index += 1) {
+      if (state.urls[index]) continue;
+      state.urls[index] = resolveUrl(state.parts[index], state, false).catch((err) => {
+        warn("piece " + (index + 1) + ": " + reason(err));
+        return null;
+      });
     }
-    return state.urls[index];
   }
 
   async function play(state) {
@@ -315,29 +439,21 @@
     const piece = state.index + 1;
     let url;
     try {
-      url = await urlFor(state, state.index);
+      url = await state.urls[state.index];
+      if (!url) throw new Error("no audio for this piece");
     } catch (err) {
       warn("no voice for piece " + piece + ": " + reason(err));
-      const last = reason(err);
       finish(state);
-      toast("Voice host said " + last);
+      toast("Voice host said " + reason(err));
       openInBrowser(googleUrl(state.parts[state.index]));
       return;
     }
     if (speaking !== state || state.dead) return;
 
-    log("piece " + piece + "/" + state.parts.length + ", " + state.parts[state.index].length +
-      " characters, " + state.provider);
-
     try {
       state.player = phoenix.ui.mount("root", {
         kind: "view",
-        props: {
-          absolute: true,
-          width: 1,
-          height: 1,
-          opacity: 0.01,
-        },
+        props: { absolute: true, width: 1, height: 1, opacity: 0.01 },
         children: [
           {
             kind: "player",
@@ -361,31 +477,80 @@
       return;
     }
 
-    // Warm the next piece while this one plays, so a slow voice path does not
-    // leave a gap between sentences.
-    urlFor(state, state.index + 1).catch(() => {});
+    if (state.index === 0) {
+      log("tap to sound: " + (Date.now() - state.tap) + " ms, piece 1/" + state.parts.length +
+        " from " + state.path);
+    } else {
+      log("piece " + piece + "/" + state.parts.length + " from " + state.path);
+    }
 
+    fill(state);
     const wait = estimate(state.parts[state.index]);
     phoenix.sleep(wait).then(() => advance(state));
   }
 
-  // Last resort when no voice host will answer for the player: hand the mp3 to
-  // the browser, which plays it on the phone's own media player.
   function openInBrowser(url) {
     try {
       phoenix.bridge.invoke(37, 150, { url });
-      toast("Playing in your browser");
-      return;
+      return true;
     } catch (err) {
       warn("openURL with a field failed: " + reason(err));
     }
     try {
       phoenix.bridge.invoke(37, 150, url);
-      toast("Playing in your browser");
+      return true;
     } catch (err) {
       warn("openURL failed: " + reason(err));
-      toast("Could not play this out loud");
+      return false;
     }
+  }
+
+  // Base64 of the UTF-8 bytes, for the page that speaks with the phone's voice.
+  function base64(text) {
+    const bytes = [];
+    for (let i = 0; i < text.length; i += 1) {
+      let code = text.charCodeAt(i);
+      if (code > 0x7f) {
+        if (code < 0x800) {
+          bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+        } else if (code < 0xd800 || code >= 0xe000) {
+          bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+        } else {
+          i += 1;
+          code = 0x10000 + (((code & 0x3ff) << 10) | (text.charCodeAt(i) & 0x3ff));
+          bytes.push(
+            0xf0 | (code >> 18),
+            0x80 | ((code >> 12) & 0x3f),
+            0x80 | ((code >> 6) & 0x3f),
+            0x80 | (code & 0x3f)
+          );
+        }
+      } else {
+        bytes.push(code);
+      }
+    }
+    const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i];
+      const b = bytes[i + 1];
+      const c = bytes[i + 2];
+      out += table[a >> 2];
+      out += table[((a & 3) << 4) | (b === undefined ? 0 : b >> 4)];
+      out += b === undefined ? "=" : table[((b & 15) << 2) | (c === undefined ? 0 : c >> 6)];
+      out += c === undefined ? "=" : table[c & 63];
+    }
+    return out;
+  }
+
+  function speakWithPhone(text) {
+    const url = SPEAK_PAGE + "#t=" + encodeURIComponent(base64(text)) + "&l=" +
+      encodeURIComponent(settings.voice || "en");
+    if (!openInBrowser(url)) {
+      toast("Could not open the browser");
+      return;
+    }
+    toast("Reading in your browser");
   }
 
   async function read(message) {
@@ -395,25 +560,32 @@
       return;
     }
     const text = (lead(message) + body).trim();
+    const tap = Date.now();
 
     stop();
+
+    if ((settings.engine || "discord") === "phone") {
+      speakWithPhone(text);
+      log("tap to browser: " + (Date.now() - tap) + " ms");
+      return;
+    }
+
     const state = {
       parts: pieces(text),
       index: 0,
       player: null,
       dead: false,
       urls: [],
-      provider: provider,
+      path: null,
+      tap: tap,
     };
     speaking = state;
-    const mine = ++generation;
 
+    // The first piece starts now; the rest follow as soon as it is playing.
+    state.urls[0] = resolveUrl(state.parts[0], state, true);
     await play(state);
-    if (mine !== generation) return;
   }
 
-  // The player reports when a piece ends; that moves straight to the next one
-  // instead of waiting out the estimate.
   try {
     phoenix.ui.onEvent("playFinished", (event) => {
       if (!speaking || !event) return;
