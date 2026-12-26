@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.1.0
+// @version 1.2.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -10,21 +10,16 @@
 // Create Thread. Tapping it speaks the message through Discord's own player
 // view, so the sound comes out of the phone the same way a voice message does.
 //
-// The speech itself comes from Google Translate's text-to-speech endpoint: no
-// key, no account, and it speaks Hindi as well as English. A request takes
-// about 200 characters, so a longer message is split at sentence ends and the
-// pieces are played one after another.
-//
-// 1.1.0: the first version would not play at all if its own check request
-// failed, which is how it behaved on the phone. The check is now only a way to
-// pick which Google host to use, and playing never waits on it.
+// Two voice paths, because Google's translate endpoint throttles hard per
+// address and a phone on mobile data sits behind a shared one:
+//   1. Google's translate voice, straight to the player. No middleman, but a
+//      429 on a throttled address.
+//   2. soundoftext, which synthesizes on its own server and hands back an mp3
+//      on its own CDN. Not affected by the phone's address at all.
+// The first piece is checked against path 1; if that host refuses, the whole
+// message is read through path 2 instead. Whichever worked is remembered.
 
 (() => {
-  // The same voice on three hosts. They differ by region, and a plugin's own
-  // requests can be blocked where Discord's player is not, so the check picks
-  // one and playing carries on regardless.
-  const HOSTS = ["translate.google.com", "translate.googleapis.com", "translate.google.co.in"];
-  const PATH = "/translate_tts";
   const CHUNK = 180;
   const AID = "read-aloud-player";
 
@@ -51,6 +46,24 @@
     { value: "id", label: "Indonesian" },
   ];
 
+  // soundoftext names its voices by language and region, and only some of
+  // these exist there. A missing one simply means path 2 cannot help in that
+  // language, which the log says.
+  const SOT_VOICE = {
+    en: "en-US",
+    "en-GB": "en-GB",
+    "en-IN": "en-US",
+    hi: "hi-IN",
+    bn: "bn-IN",
+    es: "es-ES",
+    fr: "fr-FR",
+    de: "de-DE",
+    ja: "ja-JP",
+    ru: "ru-RU",
+    pt: "pt-BR",
+    id: "id-ID",
+  };
+
   const settings = phoenix.settings.define({
     voice: {
       type: "select",
@@ -62,7 +75,7 @@
     speed: {
       type: "select",
       title: "Speed",
-      description: "How fast it reads",
+      description: "How fast it reads. The second voice path ignores this",
       options: [
         { value: "1", label: "Normal" },
         { value: "0.85", label: "A little slower" },
@@ -80,7 +93,7 @@
 
   let speaking = null;
   let generation = 0;
-  let host = HOSTS[0];
+  let provider = null;
 
   function log(text) {
     try {
@@ -98,6 +111,10 @@
     try {
       phoenix.ui.toast(text);
     } catch {}
+  }
+
+  function reason(err) {
+    return String(err && err.message ? err.message : err);
   }
 
   // The message as something worth saying out loud: no markdown, no mentions,
@@ -166,20 +183,80 @@
     return out.filter(Boolean);
   }
 
-  function speechUrl(part, which) {
+  function googleUrl(part) {
     const voice = settings.voice || "en";
     const speed = settings.speed || "1";
     return (
-      "https://" + (which || host) + PATH +
-      "?ie=UTF-8&client=tw-ob" +
+      "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob" +
       "&tl=" + encodeURIComponent(voice) +
       "&ttsspeed=" + encodeURIComponent(speed) +
       "&q=" + encodeURIComponent(part)
     );
   }
 
+  // Path 1. Asks for the audio and hands back the same URL for the player, so
+  // a refused request is known before anything is mounted. Only the first
+  // piece is asked twice; the rest go straight to the player.
+  async function fromGoogle(part, check) {
+    const url = googleUrl(part);
+    if (!check || typeof phoenix.fetch !== "function") return url;
+    const reply = await phoenix.fetch(url);
+    if (!reply.ok) throw new Error("HTTP " + reply.status);
+    const bytes = reply.bytes ? reply.bytes() : null;
+    const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
+    if (size < 512) throw new Error("only " + size + " bytes");
+    return url;
+  }
+
+  // Path 2. soundoftext makes the audio on its own server and gives back an mp3
+  // on its own CDN, so the phone's own address is never the one being throttled.
+  async function fromSoundOfText(part) {
+    const voice = SOT_VOICE[settings.voice || "en"];
+    if (!voice) throw new Error("no voice for " + (settings.voice || "en"));
+    const made = await phoenix.fetch("https://api.soundoftext.com/sounds", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ engine: "Google", data: { text: part, voice: voice } }),
+    });
+    if (!made.ok) throw new Error("HTTP " + made.status);
+    const answer = made.json();
+    const id = answer && answer.id;
+    if (!id) throw new Error("no id back");
+    for (let tries = 0; tries < 8; tries += 1) {
+      await phoenix.sleep(tries === 0 ? 600 : 400);
+      const reply = await phoenix.fetch("https://api.soundoftext.com/sounds/" + id);
+      if (!reply.ok) throw new Error("HTTP " + reply.status);
+      const sound = reply.json();
+      if (sound && sound.status === "Done" && sound.location) return String(sound.location);
+      if (sound && sound.status === "Error") throw new Error(sound.message || "could not make it");
+    }
+    throw new Error("not ready");
+  }
+
+  // The mp3 for a piece, from the first voice path that answers. A path that
+  // worked stays chosen for the rest of this message and for later ones.
+  async function resolveUrl(part, state, check) {
+    const order = state.provider
+      ? [state.provider].concat(["google", "soundoftext"].filter((name) => name !== state.provider))
+      : ["google", "soundoftext"];
+    let last = "";
+    for (const name of order) {
+      try {
+        const url = name === "google" ? await fromGoogle(part, check) : await fromSoundOfText(part);
+        if (provider !== name) log("voice path: " + name);
+        state.provider = name;
+        provider = name;
+        return url;
+      } catch (err) {
+        last = name + ": " + reason(err);
+        warn("voice path " + last);
+      }
+    }
+    throw new Error(last || "no voice host answered");
+  }
+
   // Roughly how long a piece takes, for the case where the player never tells
-  // us it finished. Google's voice reads about 14 characters a second.
+  // us it finished. The first voice reads about 14 characters a second.
   function estimate(part) {
     const speed = Number(settings.speed) || 1;
     return Math.max(2000, Math.round((part.length / (14 * speed)) * 1000) + 1500);
@@ -218,7 +295,16 @@
     play(state);
   }
 
-  function play(state) {
+  // The mp3 for a piece, asked for once and kept while it is being fetched.
+  function urlFor(state, index) {
+    if (index >= state.parts.length) return Promise.resolve(null);
+    if (!state.urls[index]) {
+      state.urls[index] = resolveUrl(state.parts[index], state, index === 0);
+    }
+    return state.urls[index];
+  }
+
+  async function play(state) {
     if (speaking !== state || state.dead) return;
     unmount(state);
     if (state.index >= state.parts.length) {
@@ -226,10 +312,22 @@
       return;
     }
 
-    const part = state.parts[state.index];
-    const url = speechUrl(part, state.host);
-    log("piece " + (state.index + 1) + "/" + state.parts.length + ", " + part.length +
-      " characters, from " + state.host);
+    const piece = state.index + 1;
+    let url;
+    try {
+      url = await urlFor(state, state.index);
+    } catch (err) {
+      warn("no voice for piece " + piece + ": " + reason(err));
+      const last = reason(err);
+      finish(state);
+      toast("Voice host said " + last);
+      openInBrowser(googleUrl(state.parts[state.index]));
+      return;
+    }
+    if (speaking !== state || state.dead) return;
+
+    log("piece " + piece + "/" + state.parts.length + ", " + state.parts[state.index].length +
+      " characters, " + state.provider);
 
     try {
       state.player = phoenix.ui.mount("root", {
@@ -257,17 +355,21 @@
         ],
       });
     } catch (err) {
-      warn("could not mount the player: " + err);
+      warn("could not mount the player: " + reason(err));
       finish(state);
       openInBrowser(url);
       return;
     }
 
-    const wait = estimate(part);
+    // Warm the next piece while this one plays, so a slow voice path does not
+    // leave a gap between sentences.
+    urlFor(state, state.index + 1).catch(() => {});
+
+    const wait = estimate(state.parts[state.index]);
     phoenix.sleep(wait).then(() => advance(state));
   }
 
-  // Last resort when Discord's player will not take the audio: hand the mp3 to
+  // Last resort when no voice host will answer for the player: hand the mp3 to
   // the browser, which plays it on the phone's own media player.
   function openInBrowser(url) {
     try {
@@ -275,46 +377,15 @@
       toast("Playing in your browser");
       return;
     } catch (err) {
-      warn("openURL with a field failed: " + err);
+      warn("openURL with a field failed: " + reason(err));
     }
     try {
       phoenix.bridge.invoke(37, 150, url);
       toast("Playing in your browser");
     } catch (err) {
-      warn("openURL failed: " + err);
+      warn("openURL failed: " + reason(err));
       toast("Could not play this out loud");
     }
-  }
-
-  // Which host to ask. This is a choice, never a gate: if the plugin cannot
-  // make its own request at all, the first host is used and playing goes ahead,
-  // because Discord's player is a different path to the same audio.
-  async function pickHost(state) {
-    if (typeof phoenix.fetch !== "function") {
-      warn("no fetch in this build, so the first host is used unasked");
-      state.host = HOSTS[0];
-      return;
-    }
-    let last = "";
-    for (const candidate of HOSTS) {
-      try {
-        const reply = await phoenix.fetch(speechUrl(state.parts[0], candidate));
-        const bytes = reply.bytes ? reply.bytes() : null;
-        const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
-        log("check " + candidate + ": HTTP " + reply.status + ", " + size + " bytes");
-        if (reply.ok && size >= 512) {
-          state.host = candidate;
-          return;
-        }
-        last = "HTTP " + reply.status + ", " + size + " bytes";
-      } catch (err) {
-        last = String(err && err.message ? err.message : err);
-        warn("check " + candidate + ": " + last);
-      }
-    }
-    warn("no host answered the check: " + last);
-    state.host = HOSTS[0];
-    state.checkFailed = last;
   }
 
   async function read(message) {
@@ -326,18 +397,19 @@
     const text = (lead(message) + body).trim();
 
     stop();
-    const state = { parts: pieces(text), index: 0, player: null, dead: false, host: host };
+    const state = {
+      parts: pieces(text),
+      index: 0,
+      player: null,
+      dead: false,
+      urls: [],
+      provider: provider,
+    };
     speaking = state;
     const mine = ++generation;
 
-    await pickHost(state);
+    await play(state);
     if (mine !== generation) return;
-
-    host = state.host;
-    if (state.checkFailed) {
-      toast("Voice host said " + state.checkFailed);
-    }
-    play(state);
   }
 
   // The player reports when a piece ends; that moves straight to the next one
@@ -349,7 +421,7 @@
       if (mine && mine.indexOf(event.node) !== -1) advance(speaking);
     });
   } catch (err) {
-    warn("no playFinished events: " + err);
+    warn("no playFinished events: " + reason(err));
   }
 
   const removeRead = phoenix.ui.addMessageAction({
@@ -357,7 +429,7 @@
     icon: "res://ic_mana_chat_speak",
     priority: 10,
     onPress(ctx) {
-      read(ctx && ctx.message).catch((err) => warn("read failed: " + err));
+      read(ctx && ctx.message).catch((err) => warn("read failed: " + reason(err)));
     },
   });
 
