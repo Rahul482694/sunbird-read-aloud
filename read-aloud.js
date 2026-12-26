@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.8.0
+// @version 1.9.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -244,52 +244,24 @@
 
   // Split at a sentence end, then at a comma, then at a space, so a piece
   // never breaks a word in half.
+  // One message goes to the relay as one request. The relay splits it into
+  // sentences itself and writes them into a single stream, so the player plays
+  // one continuous file and there is no gap between sentences. Only a message
+  // longer than the relay's limit is cut here.
+  const RELAY_MAX = 1900;
+
   function pieces(text) {
     const out = [];
     let rest = text.trim();
-    // The first piece is the first sentence on its own. A short first request
-    // comes back from the voice service much sooner, so sound starts sooner,
-    // and the rest is already being fetched while it speaks.
-    if (rest.length > 120) {
-      const head = rest.slice(0, 120);
-      const stop = head.search(/[.!?\u0964\u061F]\s/);
-      if (stop > 20) {
-        out.push(rest.slice(0, stop + 1).trim());
-        rest = rest.slice(stop + 1).trim();
-      }
-    }
-    while (rest.length > CHUNK) {
-      const window = rest.slice(0, CHUNK + 1);
-      let cut = -1;
-      for (const pattern of [/[.!?…]["')\]]?\s/g, /[,;:]\s/g, /\s/g]) {
-        let match;
-        let last = -1;
-        pattern.lastIndex = 0;
-        while ((match = pattern.exec(window)) !== null) last = match.index + match[0].length;
-        if (last > CHUNK * 0.4) {
-          cut = last;
-          break;
-        }
-      }
-      if (cut <= 0) cut = CHUNK;
+    while (rest.length > RELAY_MAX) {
+      const window = rest.slice(0, RELAY_MAX + 1);
+      let cut = window.lastIndexOf(" ");
+      if (cut < RELAY_MAX * 0.5) cut = RELAY_MAX;
       out.push(rest.slice(0, cut).trim());
       rest = rest.slice(cut).trim();
     }
     if (rest) out.push(rest);
     return out.filter(Boolean);
-  }
-
-  // Devanagari in the message means Hindi, whatever the setting says: Ava is
-  // multilingual, so the voice is right either way and only the fallbacks need
-  // telling.
-  function looksHindi(text) {
-    return /[\u0900-\u097F]/.test(text || "");
-  }
-
-  function langFor(text) {
-    const chosen = settings.voice || "en";
-    if (looksHindi(text) && chosen.indexOf("hi") !== 0) return "hi";
-    return chosen;
   }
 
   function googleUrl(part) {
