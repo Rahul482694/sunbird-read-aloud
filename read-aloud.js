@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.3.0
+// @version 1.4.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -30,6 +30,10 @@
 
 (() => {
   const CHUNK = 180;
+  // The mp3s end with about half a second of near-silence after the last word,
+  // so the player is left running that long instead of being torn down on the
+  // final "finished", which is what made the ending sound cut off.
+  const TAIL_MS = 900;
   const AID = "read-aloud-player";
   const SPEAK_PAGE = "https://rahul482694.github.io/sunbird-read-aloud/speak.html";
 
@@ -413,7 +417,24 @@
   function advance(state) {
     if (speaking !== state || state.dead) return;
     state.index += 1;
+    if (state.index >= state.parts.length) {
+      end(state);
+      return;
+    }
     play(state);
+  }
+
+  // The last piece is done: let the player run out its own tail, then let go.
+  function end(state) {
+    if (speaking !== state || state.dead) return;
+    state.dead = true;
+    log("last piece done, letting it run out " + TAIL_MS + " ms");
+    phoenix.sleep(TAIL_MS).then(() => {
+      if (speaking !== state) return;
+      speaking = null;
+      unmount(state);
+      if (state.tap) log("finished after " + (Date.now() - state.tap) + " ms");
+    });
   }
 
   // Every piece is asked for as soon as the first one is playing, not one at a
@@ -432,7 +453,7 @@
     if (speaking !== state || state.dead) return;
     unmount(state);
     if (state.index >= state.parts.length) {
-      finish(state);
+      end(state);
       return;
     }
 
