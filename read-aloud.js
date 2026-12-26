@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.0.0
+// @version 1.1.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -14,9 +14,17 @@
 // key, no account, and it speaks Hindi as well as English. A request takes
 // about 200 characters, so a longer message is split at sentence ends and the
 // pieces are played one after another.
+//
+// 1.1.0: the first version would not play at all if its own check request
+// failed, which is how it behaved on the phone. The check is now only a way to
+// pick which Google host to use, and playing never waits on it.
 
 (() => {
-  const ENDPOINT = "https://translate.google.com/translate_tts";
+  // The same voice on three hosts. They differ by region, and a plugin's own
+  // requests can be blocked where Discord's player is not, so the check picks
+  // one and playing carries on regardless.
+  const HOSTS = ["translate.google.com", "translate.googleapis.com", "translate.google.co.in"];
+  const PATH = "/translate_tts";
   const CHUNK = 180;
   const AID = "read-aloud-player";
 
@@ -72,6 +80,7 @@
 
   let speaking = null;
   let generation = 0;
+  let host = HOSTS[0];
 
   function log(text) {
     try {
@@ -157,11 +166,11 @@
     return out.filter(Boolean);
   }
 
-  function speechUrl(part) {
+  function speechUrl(part, which) {
     const voice = settings.voice || "en";
     const speed = settings.speed || "1";
     return (
-      ENDPOINT +
+      "https://" + (which || host) + PATH +
       "?ie=UTF-8&client=tw-ob" +
       "&tl=" + encodeURIComponent(voice) +
       "&ttsspeed=" + encodeURIComponent(speed) +
@@ -218,8 +227,9 @@
     }
 
     const part = state.parts[state.index];
-    const url = speechUrl(part);
-    log("piece " + (state.index + 1) + "/" + state.parts.length + ", " + part.length + " characters");
+    const url = speechUrl(part, state.host);
+    log("piece " + (state.index + 1) + "/" + state.parts.length + ", " + part.length +
+      " characters, from " + state.host);
 
     try {
       state.player = phoenix.ui.mount("root", {
@@ -248,7 +258,6 @@
       });
     } catch (err) {
       warn("could not mount the player: " + err);
-      state.mountFailed = true;
       finish(state);
       openInBrowser(url);
       return;
@@ -277,6 +286,37 @@
     }
   }
 
+  // Which host to ask. This is a choice, never a gate: if the plugin cannot
+  // make its own request at all, the first host is used and playing goes ahead,
+  // because Discord's player is a different path to the same audio.
+  async function pickHost(state) {
+    if (typeof phoenix.fetch !== "function") {
+      warn("no fetch in this build, so the first host is used unasked");
+      state.host = HOSTS[0];
+      return;
+    }
+    let last = "";
+    for (const candidate of HOSTS) {
+      try {
+        const reply = await phoenix.fetch(speechUrl(state.parts[0], candidate));
+        const bytes = reply.bytes ? reply.bytes() : null;
+        const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
+        log("check " + candidate + ": HTTP " + reply.status + ", " + size + " bytes");
+        if (reply.ok && size >= 512) {
+          state.host = candidate;
+          return;
+        }
+        last = "HTTP " + reply.status + ", " + size + " bytes";
+      } catch (err) {
+        last = String(err && err.message ? err.message : err);
+        warn("check " + candidate + ": " + last);
+      }
+    }
+    warn("no host answered the check: " + last);
+    state.host = HOSTS[0];
+    state.checkFailed = last;
+  }
+
   async function read(message) {
     const body = spoken(message);
     if (!body) {
@@ -286,27 +326,17 @@
     const text = (lead(message) + body).trim();
 
     stop();
-    const state = { parts: pieces(text), index: 0, player: null, dead: false };
+    const state = { parts: pieces(text), index: 0, player: null, dead: false, host: host };
     speaking = state;
     const mine = ++generation;
 
-    // Check the first piece really comes back as audio before playing it, so a
-    // blocked host shows up as a message instead of silence.
-    try {
-      const reply = await phoenix.fetch(speechUrl(state.parts[0]));
-      if (!reply.ok) throw new Error("HTTP " + reply.status);
-      const bytes = reply.bytes();
-      if (!bytes || bytes.length < 512) throw new Error("only " + (bytes ? bytes.length : 0) + " bytes");
-      log("voice answered with " + bytes.length + " bytes of audio");
-    } catch (err) {
-      if (mine !== generation) return;
-      warn("the voice host did not answer: " + err);
-      speaking = null;
-      toast("The voice service did not answer");
-      return;
-    }
-
+    await pickHost(state);
     if (mine !== generation) return;
+
+    host = state.host;
+    if (state.checkFailed) {
+      toast("Voice host said " + state.checkFailed);
+    }
     play(state);
   }
 
