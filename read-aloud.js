@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.5.0
+// @version 1.6.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -11,9 +11,10 @@
 // view, so the sound comes out of the phone the same way a voice message does.
 //
 // Two engines, because they trade off differently:
-//   "discord" (default) plays the message inside Discord, using Google's
-//     translate voice, with soundoftext as the path for when Google throttles
-//     the phone's address (it did: HTTP 429).
+//   "discord" (default) plays the message inside Discord. The first voice is
+//     freeapi.pro, which speaks with Microsoft's Edge voices and needs no key;
+//     then Google's translate voice; then soundoftext, for when Google
+//     throttles the phone's address (it did: HTTP 429).
 //   "phone" opens a page that speaks with the phone's own text-to-speech, the
 //     same engine the Google Translate app uses, so it sounds like the app.
 //     It leaves Discord for a moment while it speaks.
@@ -80,6 +81,20 @@
     id: "id-ID",
   };
 
+  // freeapi.pro answers with Edge voices: they sound like a person rather than
+  // the flat translate voice. It fails per voice, not per service, so the
+  // plugin retries once and then remembers the voice that failed.
+  const EDGE_VOICES = [
+    { value: "voice-110", label: "Ava (English and Hindi)" },
+    { value: "voice-112", label: "Brian (English)" },
+    { value: "voice-115", label: "Emma (English)" },
+    { value: "voice-119", label: "Jenny (English)" },
+    { value: "voice-118", label: "Guy (English)" },
+    { value: "voice-107", label: "Andrew (English)" },
+    { value: "voice-166", label: "Swara (Hindi)" },
+    { value: "voice-165", label: "Madhur (Hindi)" },
+  ];
+
   const settings = phoenix.settings.define({
     engine: {
       type: "select",
@@ -98,6 +113,13 @@
       description: "Which language it reads in",
       options: VOICES,
       default: "en",
+    },
+    voiceEdge: {
+      type: "select",
+      title: "Voice",
+      description: "The Edge voice used for every language. Ava speaks English and Hindi. A voice that starts failing is skipped for a while",
+      options: EDGE_VOICES,
+      default: "voice-110",
     },
     speed: {
       type: "select",
@@ -270,6 +292,64 @@
     return err;
   }
 
+  function edgeVoice() {
+    return settings.voiceEdge || "voice-110";
+  }
+
+  function base64Bytes(bytes) {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += chars[a >> 2];
+      out += chars[((a & 3) << 4) | (b >> 4)];
+      out += i + 1 < bytes.length ? chars[((b & 15) << 2) | (c >> 6)] : "=";
+      out += i + 2 < bytes.length ? chars[c & 63] : "=";
+    }
+    return out;
+  }
+
+  async function freeapiOnce(part, voice) {
+    const reply = await phoenix.fetch("https://freeapi.pro/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: part, voice: voice }),
+    });
+    if (!reply.ok) throw refused(reply.status);
+    const bytes = reply.bytes ? reply.bytes() : null;
+    const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
+    if (size < 512) throw new Error("only " + size + " bytes");
+    return "data:audio/mpeg;base64," + base64Bytes(bytes);
+  }
+
+  // One retry, then the voice is remembered as broken for a while so the next
+  // press does not pay for it again.
+  async function askFreeapi(part) {
+    const voice = edgeVoice();
+    if (!voice) throw new Error("no Edge voice for " + (settings.voice || "en"));
+    const key = "freeapi:" + voice;
+    if (status(key) === "refused") throw new Error("voice resting");
+    try {
+      const url = await freeapiOnce(part, voice);
+      remember(key, true, GOOD_MS);
+      log("freeapi voice " + voice);
+      return url;
+    } catch (first) {
+      log("freeapi retry: " + reason(first));
+      await phoenix.sleep(250);
+      try {
+        const url = await freeapiOnce(part, voice);
+        remember(key, true, GOOD_MS);
+        return url;
+      } catch (err) {
+        remember(key, false, err.status === 429 || err.status === 403 ? REFUSED_MS : 10 * 60 * 1000);
+        throw err;
+      }
+    }
+  }
+
   // Google's own audio, checked once. A pass is remembered so later presses
   // mount the player with no round trip at all.
   async function askGoogle(part, check) {
@@ -320,8 +400,8 @@
     }
 
     const order = state.path
-      ? [state.path].concat(["google", "soundoftext"].filter((name) => name !== state.path))
-      : ["google", "soundoftext"];
+      ? [state.path].concat(["freeapi", "google", "soundoftext"].filter((name) => name !== state.path))
+      : ["freeapi", "google", "soundoftext"];
     const usable = order.filter((name) => status(name) !== "refused");
     const skipped = order.filter((name) => status(name) === "refused");
     if (skipped.length) log("skipping " + skipped.join(", ") + " (refused recently)");
@@ -332,7 +412,10 @@
       const good = status(name) === "good";
       try {
         let url;
-        if (name === "google") {
+        if (name === "freeapi") {
+          url = await askFreeapi(part);
+          remember("freeapi", true, GOOD_MS);
+        } else if (name === "google") {
           if (good || !first) {
             // Known to work, or a later piece on a path already proven: no check.
             url = await askGoogle(part, false);
