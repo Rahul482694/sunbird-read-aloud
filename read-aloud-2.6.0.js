@@ -51,27 +51,14 @@
   const GOOD_MS = 10 * 60 * 1000;
   const CACHE_LIMIT = 60;
 
+  // Only the languages with a voice of their own behind them. English has
+  // three, because Google speaks each with a different accent; Hindi has one
+  // language and two voices, and the voices are in the Voice setting.
   const VOICES = [
-    { value: "en", label: "English" },
+    { value: "en", label: "English (US)" },
     { value: "en-GB", label: "English (UK)" },
     { value: "en-IN", label: "English (India)" },
     { value: "hi", label: "Hindi" },
-    { value: "bn", label: "Bengali" },
-    { value: "mr", label: "Marathi" },
-    { value: "ta", label: "Tamil" },
-    { value: "te", label: "Telugu" },
-    { value: "gu", label: "Gujarati" },
-    { value: "kn", label: "Kannada" },
-    { value: "ml", label: "Malayalam" },
-    { value: "pa", label: "Punjabi" },
-    { value: "ur", label: "Urdu" },
-    { value: "es", label: "Spanish" },
-    { value: "fr", label: "French" },
-    { value: "de", label: "German" },
-    { value: "ja", label: "Japanese" },
-    { value: "ru", label: "Russian" },
-    { value: "pt", label: "Portuguese" },
-    { value: "id", label: "Indonesian" },
   ];
 
   const SOT_VOICE = {
@@ -154,6 +141,17 @@
       default: true,
     },
   });
+
+  // A language that is no longer offered (Tamil, Urdu, anything dropped) falls
+  // back to English instead of leaving the plugin with a voice it cannot use.
+  if (VOICES.every((choice) => choice.value !== settings.voice)) {
+    try {
+      log("language " + settings.voice + " is no longer offered, back to English");
+    } catch {}
+    try {
+      settings.voice = "en";
+    } catch {}
+  }
 
   let speaking = null;
   let generation = 0;
