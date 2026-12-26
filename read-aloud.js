@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.7.0
+// @version 2.8.0
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -175,6 +175,9 @@
   // of a message. The cap is what keeps a fifty-message burst from filling the
   // relay with audio he may never hear.
   const PREFETCH_PIECES = 8;
+  // How many waiting messages one request may carry. The cap keeps a clip
+  // short enough that a channel change still cuts it promptly.
+  const COALESCE_MAX = 3;
   const inflight = new Map();
 
   // One request per sentence, through the serial queue, shared by the player
@@ -295,7 +298,37 @@
       return;
     }
     const next = autoQueue.shift();
-    read(next, true).catch((err) => warn("auto-read failed: " + reason(err)));
+    // With a backlog, up to three waiting messages go in one request: one
+    // provider call costs the same whatever its length, so three short lines
+    // read as one clip cost one synthesis instead of three. A lone message is
+    // never held back waiting for company.
+    let chosen = next;
+    if (autoQueue.length) {
+      const said = [(lead(next) + spoken(next)).trim()];
+      const ids = [next.id];
+      while (ids.length < COALESCE_MAX && autoQueue.length) {
+        const more = autoQueue[0];
+        const text = (lead(more) + spoken(more)).trim();
+        if (!text) {
+          autoQueue.shift();
+          continue;
+        }
+        if (said.join(". ").length + 2 + text.length > PIECE_MAX) break;
+        said.push(text);
+        ids.push(more.id);
+        autoQueue.shift();
+      }
+      if (ids.length > 1) {
+        log("coalesced " + ids.length + " messages into one request");
+        chosen = {
+          id: "group:" + ids.join("+"),
+          content: said.join(". "),
+          author: null,
+          attachments: [],
+        };
+      }
+    }
+    read(chosen, true).catch((err) => warn("auto-read failed: " + reason(err)));
   }
 
   // One tiny request when the plugin loads, through the same queue as a read:
