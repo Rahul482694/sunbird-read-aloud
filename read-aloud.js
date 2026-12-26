@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.6.0
+// @version 1.7.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -12,9 +12,9 @@
 //
 // Two engines, because they trade off differently:
 //   "discord" (default) plays the message inside Discord. The first voice is
-//     freeapi.pro, which speaks with Microsoft's Edge voices and needs no key;
-//     then Google's translate voice; then soundoftext, for when Google
-//     throttles the phone's address (it did: HTTP 429).
+//     Edge's Ava, fetched through the relay on his own site; then Google's
+//     translate voice; then soundoftext, for when Google throttles the phone's
+//     address (it did: HTTP 429).
 //   "phone" opens a page that speaks with the phone's own text-to-speech, the
 //     same engine the Google Translate app uses, so it sounds like the app.
 //     It leaves Discord for a moment while it speaks.
@@ -37,6 +37,12 @@
   const TAIL_MS = 900;
   const AID = "read-aloud-player";
   const SPEAK_PAGE = "https://rahul482694.github.io/sunbird-read-aloud/speak.html";
+
+  // The voice relay: a small route on his own site. It asks freeapi.pro for the
+  // mp3 and hands it back as a plain address, because the player accepts a data:
+  // URI and then plays nothing.
+  const RELAY = "http://176.100.37.77:30182/tts";
+  const RELAY_TOKEN = "sbx7f2c9d41a8e63b5f0d2";
 
   // How long a refusal is honoured before that host is tried again.
   const REFUSED_MS = 30 * 60 * 1000;
@@ -156,6 +162,7 @@
 
   // piece text -> mp3 URL, so pressing the same message twice is instant.
   const cache = new Map();
+  const cachePath = new Map();
 
   function log(text) {
     try {
@@ -204,8 +211,9 @@
     }
   }
 
-  function remember_url(part, url) {
+  function remember_url(part, url, from) {
     cache.set(part, url);
+    if (from) cachePath.set(part, from);
     while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
   }
 
@@ -296,51 +304,38 @@
     return settings.voiceEdge || "voice-110";
   }
 
-  function base64Bytes(bytes) {
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let out = "";
-    for (let i = 0; i < bytes.length; i += 3) {
-      const a = bytes[i];
-      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-      out += chars[a >> 2];
-      out += chars[((a & 3) << 4) | (b >> 4)];
-      out += i + 1 < bytes.length ? chars[((b & 15) << 2) | (c >> 6)] : "=";
-      out += i + 2 < bytes.length ? chars[c & 63] : "=";
-    }
-    return out;
+  // The relay answers with the mp3 at its own address. It is asked once before
+  // the player is mounted, so a failure is known here and the chain can move on
+  // instead of the player silently playing nothing; the player's own request
+  // then comes out of the relay's cache.
+  function relayUrl(part) {
+    return RELAY + "?t=" + RELAY_TOKEN + "&v=" + encodeURIComponent(edgeVoice()) +
+      "&q=" + encodeURIComponent(part);
   }
 
-  async function freeapiOnce(part, voice) {
-    const reply = await phoenix.fetch("https://freeapi.pro/api/tts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: part, voice: voice }),
-    });
+  async function relayOnce(part) {
+    const reply = await phoenix.fetch(relayUrl(part));
     if (!reply.ok) throw refused(reply.status);
     const bytes = reply.bytes ? reply.bytes() : null;
     const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
     if (size < 512) throw new Error("only " + size + " bytes");
-    return "data:audio/mpeg;base64," + base64Bytes(bytes);
+    return relayUrl(part);
   }
 
-  // One retry, then the voice is remembered as broken for a while so the next
-  // press does not pay for it again.
   async function askFreeapi(part) {
     const voice = edgeVoice();
-    if (!voice) throw new Error("no Edge voice for " + (settings.voice || "en"));
     const key = "freeapi:" + voice;
     if (status(key) === "refused") throw new Error("voice resting");
     try {
-      const url = await freeapiOnce(part, voice);
+      const url = await relayOnce(part);
       remember(key, true, GOOD_MS);
-      log("freeapi voice " + voice);
+      log("relay voice " + voice);
       return url;
     } catch (first) {
-      log("freeapi retry: " + reason(first));
+      log("relay retry: " + reason(first));
       await phoenix.sleep(250);
       try {
-        const url = await freeapiOnce(part, voice);
+        const url = await relayOnce(part);
         remember(key, true, GOOD_MS);
         return url;
       } catch (err) {
@@ -396,6 +391,7 @@
     const cached = cache.get(part);
     if (cached) {
       log("cached piece");
+      if (cachePath.get(part)) state.path = cachePath.get(part);
       return cached;
     }
 
@@ -441,7 +437,7 @@
                 url = await fallback;
                 remember("soundoftext", true, GOOD_MS);
                 state.path = "soundoftext";
-                remember_url(part, url);
+                remember_url(part, url, "soundoftext");
                 return url;
               }
               throw err;
@@ -453,7 +449,7 @@
         }
         if (state.path !== name) log("voice path: " + name);
         state.path = name;
-        remember_url(part, url);
+        remember_url(part, url, name);
         return url;
       } catch (err) {
         last = name + ": " + reason(err);
