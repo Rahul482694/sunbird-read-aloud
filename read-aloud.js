@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 1.9.1
+// @version 2.0.0
 // @author Rahul482694
 // @permissions hooks http
 // @platform android
@@ -87,6 +87,7 @@
   // the flat translate voice. It fails per voice, not per service, so the
   // plugin retries once and then remembers the voice that failed.
   const EDGE_VOICES = [
+    { value: "auto", label: "Automatic (by language)" },
     { value: "voice-110", label: "Ava (English and Hindi)" },
     { value: "voice-112", label: "Brian (English)" },
     { value: "voice-115", label: "Emma (English)" },
@@ -108,9 +109,9 @@
     voiceEdge: {
       type: "select",
       title: "Voice",
-      description: "The Edge voice used for every language. Ava speaks English and Hindi. A voice that starts failing is skipped for a while",
+      description: "Automatic picks by the message: Hindi reads with Google's Hindi voice, English reads with Ava. Pick a voice here to use it for everything instead",
       options: EDGE_VOICES,
-      default: "voice-110",
+      default: "auto",
     },
     speed: {
       type: "select",
@@ -294,6 +295,16 @@
     return err;
   }
 
+  // Hindi messages go to Google's Hindi voice first, because that is the voice
+  // he knows. English goes to Ava first, because Google's English sounds
+  // robotic to him. A voice picked in settings goes first for everything.
+  function orderFor(part) {
+    const picked = settings.voiceEdge || "auto";
+    if (picked !== "auto") return ["freeapi", "google", "soundoftext"];
+    if (looksHindi(part)) return ["google", "soundoftext", "freeapi"];
+    return ["freeapi", "google", "soundoftext"];
+  }
+
   const MULTILINGUAL = ["voice-110", "voice-166", "voice-165"];
 
   function edgeVoice(text) {
@@ -380,9 +391,10 @@
       return cached;
     }
 
+    const chain = orderFor(part);
     const order = state.path
-      ? [state.path].concat(["freeapi", "google", "soundoftext"].filter((name) => name !== state.path))
-      : ["freeapi", "google", "soundoftext"];
+      ? [state.path].concat(chain.filter((name) => name !== state.path))
+      : chain;
     const usable = order.filter((name) => status(name) !== "refused");
     const skipped = order.filter((name) => status(name) === "refused");
     if (skipped.length) log("skipping " + skipped.join(", ") + " (refused recently)");
