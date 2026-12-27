@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.11.0
+// @version 2.12.0
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,13 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.12.0, from his note about the delay:
+//   - the first piece of a read no longer waits behind prefetched pieces; a
+//     press used to queue behind up to three relay requests of 2-5 s each.
+//   - Google's "is it there" check is a HEAD now instead of downloading the
+//     whole clip, which the player then downloaded a second time. Google still
+//     answers 429 to a HEAD when it is throttling, so the fallback stays.
 //
 // 2.11.0 is the code review he sent, checked line by line:
 //   - "auto" is no longer sent as a voice id. The provider answers 400 to it,
@@ -226,12 +233,13 @@
 
   // One request per sentence, through the serial queue, shared by the player
   // and the prefetcher, so the same sentence is never asked for twice.
-  function ensureAudio(part, state) {
+  function ensureAudio(part, state, priority) {
     const known = cache.get(pieceKey(part));
     if (known) return Promise.resolve(known);
     if (inflight.has(pieceKey(part))) return inflight.get(pieceKey(part));
     const holder = state || { path: speaking ? speaking.path : null };
-    const done = serial(() => resolveUrl(part, holder, true))
+    const start = () => resolveUrl(part, holder, true);
+    const done = (priority ? start() : serial(start))
       .catch((err) => {
         warn("piece: " + reason(err));
         lastAskError = reason(err);
@@ -248,7 +256,9 @@
   function askPiece(state, index) {
     if (state.urls[index]) return state.urls[index];
     state.asked[index] = Date.now();
-    state.urls[index] = ensureAudio(state.parts[index], state);
+    // The piece he is waiting for goes out at once, not behind the prefetched
+    // pieces already in the queue: on a press that wait could be 5 s.
+    state.urls[index] = ensureAudio(state.parts[index], state, index === 0);
     return state.urls[index];
   }
 
@@ -714,9 +724,24 @@
   async function askGoogle(part, check) {
     const url = googleUrl(part);
     if (!check || typeof phoenix.fetch !== "function") return url;
-    const reply = await phoenix.fetch(url);
-    if (!reply.ok) throw refused(reply.status);
-    const bytes = reply.bytes ? reply.bytes() : null;
+    // A HEAD asks the same host whether it will serve this line at all, without
+    // the clip: the player then downloads it once instead of twice. Google
+    // answers a HEAD with 429 when it is throttling, which is the whole point
+    // of the check, so a refusal still moves the chain on to soundoftext.
+    let reply = null;
+    try {
+      reply = await phoenix.fetch(url, { method: "HEAD" });
+    } catch (err) {
+      reply = null;
+    }
+    if (reply && reply.ok) return url;
+    if (reply && reply.status && reply.status !== 405 && reply.status !== 501) {
+      throw refused(reply.status);
+    }
+    // No HEAD from this host: fall back to the old whole-clip check.
+    const full = await phoenix.fetch(url);
+    if (!full.ok) throw refused(full.status);
+    const bytes = full.bytes ? full.bytes() : null;
     const size = bytes && typeof bytes.length === "number" ? bytes.length : 0;
     if (size < 512) throw new Error("only " + size + " bytes");
     return url;
