@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.13.0
+// @version 2.14.0
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,11 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.14.0: four asks at once instead of three. Measured on the live relay, eight
+// fresh pieces took 13.8 s three at a time and 9.7 s four at a time, every one
+// of them a 200. Four is also exactly what the relay lets through to the voice
+// service at once, so this uses the last slot and no more.
 //
 // 2.13.0 is his ask for proper logs: every source in the chain says which voice
 // it was trying, what came back in words (refused with a status, throttled,
@@ -199,12 +204,12 @@
   // The relay makes one thing at a time and answers 429 to anything that
   // overlaps, so audio is asked for through one queue: the next piece is
   // requested while the current one plays, never at the same moment as it.
-  // Up to three pieces are asked for at the same moment. The relay holds six
-  // requests per client and talks to the voice service four at a time, so a
-  // prefetch that used to wait for one clip before asking for the next now
-  // fills three times as fast. Measured on the relay: eight short pieces took
-  // 36.2 s asked one at a time.
-  const ASK_AT_ONCE = 3;
+  // Up to four pieces are asked for at the same moment: the relay holds six
+  // requests per client and talks to the voice service four at a time, so four
+  // is the last slot without queueing inside the relay. Measured on the live
+  // relay with eight fresh pieces: one at a time 36.2 s, three at a time 13.8 s,
+  // four at a time 9.7 s.
+  const ASK_AT_ONCE = 4;
   let asking = 0;
   const askWaiters = [];
   function serial(task) {
