@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.12.0
+// @version 2.13.0
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,12 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.13.0 is his ask for proper logs: every source in the chain says which voice
+// it was trying, what came back in words (refused with a status, throttled,
+// timed out, network error, empty body, malformed reply), the host and path
+// only (never the token or the message), how long it took, and what the chain
+// did next. One line per attempt, and one line only for a failure that repeats.
 //
 // 2.12.0, from his note about the delay:
 //   - the first piece of a read no longer waits behind prefetched pieces; a
@@ -498,6 +504,61 @@
     return String(err && err.message ? err.message : err);
   }
 
+  // What a failure was, in words that need no developer beside them.
+  function describe(err) {
+    if (!err) return "unknown problem";
+    if (err.status === 429) return "throttled, HTTP 429";
+    if (err.status) return "refused, HTTP " + err.status;
+    const text = reason(err);
+    if (/abort|timed out/i.test(text)) return "timed out";
+    if (/network|failed to fetch|networkerror|offline|socket/i.test(text)) return "network error (" + text + ")";
+    if (/only \d* ?bytes/i.test(text)) return "empty body (" + text + ")";
+    if (/json|parse|unexpected/i.test(text)) return "malformed reply (" + text + ")";
+    return text;
+  }
+
+  // Host and path only: the relay's address carries the token and the message
+  // in its query, and neither belongs in a log.
+  function where(url) {
+    const match = String(url || "").match(/^https?:\/\/([^/?#]+)([^?#]*)/i);
+    return match ? match[1] + (match[2] || "/") : "the relay";
+  }
+
+  // A short piece of the text, so a line can be matched to a message without
+  // the whole message landing in the log.
+  function excerpt(part) {
+    const text = String(part || "").replace(/\s+/g, " ").trim();
+    return text.length > 40 ? text.slice(0, 40) + "..." : text;
+  }
+
+  function sourceName(name) {
+    if (name === "freeapi") return "Ava (relay)";
+    if (name === "google") return "Google";
+    if (name === "soundoftext") return "soundoftext";
+    return name || "voice";
+  }
+
+  function voiceOf(name) {
+    return name === "freeapi" ? edgeVoice() : (settings.voice || "en");
+  }
+
+  function whereFor(name, part) {
+    if (name === "freeapi") return where(relayUrl(part));
+    if (name === "google") return "translate.google.com/translate_tts";
+    if (name === "soundoftext") return "api.soundoftext.com/sounds";
+    return name;
+  }
+
+  // One line per distinct failure: a host that refuses every piece should not
+  // fill the console with the same sentence fifty times.
+  const told = new Set();
+  function tellOnce(key, text) {
+    if (told.has(key)) return;
+    told.add(key);
+    if (told.size > 40) told.delete(told.values().next().value);
+    warn(text);
+  }
+
   function save() {
     try {
       phoenix.storage.set("paths", memory);
@@ -796,6 +857,16 @@
     for (let i = 0; i < usable.length; i += 1) {
       const name = usable[i];
       const good = status(name) === "good";
+      const attemptAt = Date.now();
+      let settled = false;
+      log("trying " + sourceName(name) + " (" + voiceOf(name) + ") at " + whereFor(name, part) +
+        ' for "' + excerpt(part) + '"');
+      // If it is still waiting after eight seconds, say so once: a hang is
+      // otherwise silence, and silence is what he cannot read.
+      phoenix.sleep(8000).then(() => {
+        if (settled) return;
+        tellOnce("slow|" + name, sourceName(name) + " still waiting after 8000 ms at " + whereFor(name, part));
+      });
       try {
         let url;
         if (name === "freeapi") {
@@ -837,19 +908,26 @@
           url = await askSoundOfText(part);
           remember("soundoftext", true, GOOD_MS);
         }
+        settled = true;
         if (state.path !== name) log("voice path: " + name);
+        log("ok: " + sourceName(name) + " in " + (Date.now() - attemptAt) + " ms");
         state.path = name;
         remember_url(part, url, name);
         return url;
       } catch (err) {
+        settled = true;
         last = name + ": " + reason(err);
         const status = err.status;
         if (status && status !== 429) {
           remember(name, false, status === 403 ? REFUSED_MS : 5 * 60 * 1000);
         }
-        warn("voice path " + last);
+        const next = usable[i + 1];
+        tellOnce(name + "|" + describe(err), sourceName(name) + " " + describe(err) +
+          " after " + (Date.now() - attemptAt) + " ms at " + whereFor(name, part) +
+          (next ? ", moving to " + sourceName(next) : ", no source left"));
       }
     }
+    tellOnce("giveup|" + last, "no source left, giving up: " + (last || "nothing answered"));
     throw new Error(last || "no voice host answered");
   }
 
@@ -934,7 +1012,7 @@
       // automatic read only logs it: opening a browser per message would be
       // worse than saying nothing.
       if (!state.auto) {
-        toast("Voice host said " + reason(err));
+        toast("Voice: " + describe(err));
         openInBrowser(googleUrl(state.parts[state.index]));
       }
       return;
@@ -962,7 +1040,7 @@
         ],
       });
     } catch (err) {
-      warn("could not mount the player: " + reason(err));
+      warn("player could not start at " + where(url) + ": " + describe(err));
       finish(state);
       openInBrowser(url);
       return;
@@ -1020,6 +1098,8 @@
     }
     const text = (lead(message) + body).trim();
     const tap = Date.now();
+    log("read: " + (auto ? "auto" : "press") + ", " + text.length + " characters, voice " +
+      voiceOf(orderFor()[0]) + ", speed " + (settings.speed || "1"));
 
     stop();
 
