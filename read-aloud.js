@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.10.0
+// @version 2.11.0
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,20 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.11.0 is the code review he sent, checked line by line:
+//   - "auto" is no longer sent as a voice id. The provider answers 400 to it,
+//     so on the default setting every English line fell through to Google.
+//   - the relay is asked for a real voice, and Speed reaches it as a rate, so
+//     Ava slows down too instead of only Google.
+//   - a piece is cached by its text AND its voice AND its speed, so changing
+//     the voice no longer replays the old one from the cache.
+//   - a voice that refuses is remembered per voice, which is what the check
+//     was reading all along.
+//   - Stop and a channel change drop the requests still waiting for a slot.
+//   - a long piece is cut at a sentence end, then a comma, then a space.
+//   - the failure toast carries the real reason instead of a fixed sentence.
+//   - SPEAK_PAGE, base64() and forget() are gone; nothing used them.
 //
 // 2.10.0 asks the relay for a piece's length (prep=1) instead of the piece
 // itself: the clip is then downloaded once, by the player, instead of twice,
@@ -47,7 +61,6 @@
   // margin past its spoken length.
   const PIECE_TAIL_MS = 1200;
   const AID = "read-aloud-player";
-  const SPEAK_PAGE = "https://rahul482694.github.io/sunbird-read-aloud/speak.html";
 
   // The voice relay: a small route on his own site. It asks freeapi.pro for the
   // mp3 and hands it back as a plain address, because the player accepts a data:
@@ -208,24 +221,27 @@
   // short enough that a channel change still cuts it promptly.
   const COALESCE_MAX = 3;
   const inflight = new Map();
+  // Why the last piece could not be made, so the toast can say it.
+  let lastAskError = "";
 
   // One request per sentence, through the serial queue, shared by the player
   // and the prefetcher, so the same sentence is never asked for twice.
   function ensureAudio(part, state) {
-    const known = cache.get(part);
+    const known = cache.get(pieceKey(part));
     if (known) return Promise.resolve(known);
-    if (inflight.has(part)) return inflight.get(part);
+    if (inflight.has(pieceKey(part))) return inflight.get(pieceKey(part));
     const holder = state || { path: speaking ? speaking.path : null };
     const done = serial(() => resolveUrl(part, holder, true))
       .catch((err) => {
         warn("piece: " + reason(err));
+        lastAskError = reason(err);
         return null;
       })
       .then((url) => {
-        inflight.delete(part);
+        inflight.delete(pieceKey(part));
         return url;
       });
-    inflight.set(part, done);
+    inflight.set(pieceKey(part), done);
     return done;
   }
 
@@ -263,11 +279,11 @@
     let made = 0;
     for (let i = 0; i < plan.length && budget > 0; i += 1) {
       const part = plan[i];
-      if (cache.has(part)) {
+      if (cache.has(pieceKey(part))) {
         ready += 1;
         continue;
       }
-      if (inflight.has(part)) continue;
+      if (inflight.has(pieceKey(part))) continue;
       budget -= 1;
       made += 1;
       const started = Date.now();
@@ -391,9 +407,18 @@
     }
   }
 
+  // A stop drops the requests still waiting for a slot, so nothing he stopped
+  // goes out afterwards.
+  function cancelAsks() {
+    const dropped = askWaiters.length;
+    askWaiters.length = 0;
+    if (dropped) log("dropped " + dropped + " waiting voice requests");
+  }
+
   function hardStop(reason) {
     const had = speaking !== null || autoQueue.length > 0;
     autoQueue = [];
+    cancelAsks();
     inflight.clear();
     stop();
     if (had) log("stopped at once: " + reason + ", queue dropped");
@@ -426,7 +451,15 @@
     }
   })();
 
-  // piece text -> mp3 URL, so pressing the same message twice is instant.
+  // A piece is cached by what it says and how it is said: the same line in
+  // another voice or at another speed is a different clip. Keying on the text
+  // alone is why changing the voice replayed the old one.
+  function pieceKey(part) {
+    const voice = settings.useEdge !== false ? edgeVoice() : "google-" + (settings.voice || "en");
+    return voice + "|" + (settings.speed || "1") + "|" + part;
+  }
+
+  // piece key -> mp3 URL, so pressing the same message twice is instant.
   const cache = new Map();
   const cachePath = new Map();
   // piece text -> how long that piece actually is, in milliseconds, as the
@@ -473,16 +506,9 @@
     save();
   }
 
-  function forget(path) {
-    if (memory[path]) {
-      delete memory[path];
-      save();
-    }
-  }
-
   function remember_url(part, url, from) {
-    cache.set(part, url);
-    if (from) cachePath.set(part, from);
+    cache.set(pieceKey(part), url);
+    if (from) cachePath.set(pieceKey(part), from);
     while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
   }
 
@@ -541,7 +567,20 @@
     let rest = String(text || "").trim();
     while (rest.length > PIECE_MAX) {
       const window = rest.slice(0, PIECE_MAX + 1);
-      let cut = window.lastIndexOf(" ");
+      // The longest sentence end that fits, so the cut falls where the voice
+      // would pause anyway; then a comma; then a space.
+      let cut = -1;
+      const ends = /[.!?\u0964]["')\]]?\s/g;
+      let found;
+      while ((found = ends.exec(window)) !== null) {
+        const end = found.index + found[0].length;
+        if (end >= PIECE_MIN && end <= PIECE_MAX) cut = end;
+      }
+      if (cut < 0) {
+        const comma = Math.max(window.lastIndexOf(", "), window.lastIndexOf("; "));
+        if (comma >= PIECE_MIN) cut = comma + 2;
+      }
+      if (cut < 0) cut = window.lastIndexOf(" ");
       if (cut < PIECE_MIN) cut = PIECE_MAX;
       out.push(rest.slice(0, cut).trim());
       rest = rest.slice(cut).trim();
@@ -584,7 +623,18 @@
   }
 
   function edgeVoice() {
-    return settings.voiceEdge || "voice-110";
+    const picked = settings.voiceEdge || "auto";
+    if (picked !== "auto") return picked;
+    // "auto" is a setting, not a voice the relay can ask for: the provider
+    // answers 400 to it. Automatic means Ava for English, which is what the
+    // setting describes; Hindi is spoken by Google before the relay is tried.
+    return (settings.voice || "en") === "hi" ? "voice-166" : "voice-110";
+  }
+
+  // How much slower than normal to speak, as the provider's rate (-100..100).
+  function rate() {
+    const speed = Number(settings.speed) || 1;
+    return Math.round((speed - 1) * 100);
   }
 
   // The relay answers with the mp3 at its own address. It is asked once before
@@ -593,7 +643,7 @@
   // then comes out of the relay's cache.
   function relayUrl(part) {
     return RELAY + "?t=" + RELAY_TOKEN + "&v=" + encodeURIComponent(edgeVoice()) +
-      "&q=" + encodeURIComponent(part);
+      "&r=" + rate() + "&q=" + encodeURIComponent(part);
   }
 
   // One HEAD tells us the phone can reach the relay at all; it costs a third of
@@ -623,7 +673,10 @@
         continue;
       }
       if (!reply.ok) {
-        remember("relay", false, REFUSED_MS);
+        // Remembered against the voice, which is the key the check at the top
+        // reads. It used to be saved as "relay", so a failing voice was never
+        // actually rested.
+        remember(key, false, REFUSED_MS);
         throw refused(reply.status);
       }
       const bytes = reply.bytes ? reply.bytes() : null;
@@ -641,7 +694,7 @@
         }
         if (info && info.bytes) {
           if (info.bytes < 512) throw new Error("only " + info.bytes + " bytes");
-          if (info.ms) speechMs.set(part, info.ms);
+          if (info.ms) speechMs.set(pieceKey(part), info.ms);
           remember("relay", true, 24 * 60 * 60 * 1000);
           log("audio ready in " + (Date.now() - started) + " ms, " + info.bytes +
             " bytes, " + (info.ms || 0) + " ms of speech");
@@ -699,10 +752,10 @@
   // that refused recently is skipped without a request, and the fallback starts
   // in the same breath as the check rather than after it.
   async function resolveUrl(part, state, first) {
-    const cached = cache.get(part);
+    const cached = cache.get(pieceKey(part));
     if (cached) {
       log("cached piece");
-      if (cachePath.get(part)) state.path = cachePath.get(part);
+      if (cachePath.get(pieceKey(part))) state.path = cachePath.get(pieceKey(part));
       return cached;
     }
 
@@ -844,11 +897,11 @@
     }
 
     const piece = state.index + 1;
-    const fromCache = cache.has(state.parts[state.index]);
+    const fromCache = cache.has(pieceKey(state.parts[state.index]));
     let url;
     try {
       url = await state.urls[state.index];
-      if (!url) throw new Error("no audio for this piece");
+      if (!url) throw new Error(lastAskError || "no audio for this piece");
     } catch (err) {
       warn("no voice for piece " + piece + ": " + reason(err));
       finish(state);
@@ -911,7 +964,7 @@
     // The relay's own measurement when we have one: the character estimate is
     // about 1.3 s long on a short piece, which was dead air before the next
     // piece started.
-    const known = speechMs.get(state.parts[state.index]) || 0;
+    const known = speechMs.get(pieceKey(state.parts[state.index])) || 0;
     const wait = (known || estimate(state.parts[state.index])) +
       (state.index === 0 ? COLD_MS : PIECE_TAIL_MS);
     const at = state.index;
@@ -932,44 +985,6 @@
       warn("openURL failed: " + reason(err));
       return false;
     }
-  }
-
-  // Base64 of the UTF-8 bytes, for the page that speaks with the phone's voice.
-  function base64(text) {
-    const bytes = [];
-    for (let i = 0; i < text.length; i += 1) {
-      let code = text.charCodeAt(i);
-      if (code > 0x7f) {
-        if (code < 0x800) {
-          bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
-        } else if (code < 0xd800 || code >= 0xe000) {
-          bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-        } else {
-          i += 1;
-          code = 0x10000 + (((code & 0x3ff) << 10) | (text.charCodeAt(i) & 0x3ff));
-          bytes.push(
-            0xf0 | (code >> 18),
-            0x80 | ((code >> 12) & 0x3f),
-            0x80 | ((code >> 6) & 0x3f),
-            0x80 | (code & 0x3f)
-          );
-        }
-      } else {
-        bytes.push(code);
-      }
-    }
-    const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let out = "";
-    for (let i = 0; i < bytes.length; i += 3) {
-      const a = bytes[i];
-      const b = bytes[i + 1];
-      const c = bytes[i + 2];
-      out += table[a >> 2];
-      out += table[((a & 3) << 4) | (b === undefined ? 0 : b >> 4)];
-      out += b === undefined ? "=" : table[((b & 15) << 2) | (c === undefined ? 0 : c >> 6)];
-      out += c === undefined ? "=" : table[c & 63];
-    }
-    return out;
   }
 
   async function read(message, auto) {
@@ -1019,6 +1034,7 @@
     priority: 10,
     onPress(ctx) {
       autoQueue = [];
+      cancelAsks();
       read(ctx && ctx.message).catch((err) => warn("read failed: " + reason(err)));
     },
   });
@@ -1032,6 +1048,7 @@
     },
     onPress() {
       autoQueue = [];
+      cancelAsks();
       stop();
       toast("Stopped");
     },
