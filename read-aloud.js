@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.14.0
+// @version 2.15.0
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,13 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.15.0: the first piece of a message is kept to 90 characters. The provider
+// takes much longer on a long clip than on a short one: measured on the live
+// relay, a 190-character line came back in 8.0 to 12.3 s, a 90-character one
+// in 2.9 to 3.8 s, and a 45-character one in 3.0 to 5.7 s. The first word is
+// what he waits for, so it is asked for in a short piece; the rest of the
+// message keeps the longer size so there are fewer joins to hear.
 //
 // 2.14.0: four asks at once instead of three. Measured on the live relay, eight
 // fresh pieces took 13.8 s three at a time and 9.7 s four at a time, every one
@@ -285,7 +292,7 @@
     for (let i = 0; i < autoQueue.length; i += 1) {
       const body = spoken(autoQueue[i]);
       if (!body) continue;
-      const parts = pieces((lead(autoQueue[i]) + body).trim());
+      const parts = piecesWith((lead(autoQueue[i]) + body).trim());
       for (let j = 0; j < parts.length; j += 1) plan.push(parts[j]);
     }
     return plan;
@@ -638,11 +645,25 @@
   const PIECE_MAX = 190;
   const PIECE_MIN = 60;
 
-  function pieces(text) {
+  // The first piece short, the rest as long as they were: the first word is
+  // what he waits for, and a short clip comes back far sooner.
+  const FIRST_PIECE_MAX = 90;
+
+  function piecesWith(text) {
+    const whole = String(text || "").trim();
+    const head = pieces(whole, FIRST_PIECE_MAX);
+    if (head.length < 2) return head;
+    const first = head[0];
+    const rest = whole.slice(whole.indexOf(first) + first.length).trim();
+    return [first].concat(pieces(rest));
+  }
+
+  function pieces(text, max) {
+    const limit = max || PIECE_MAX;
     const out = [];
     let rest = String(text || "").trim();
-    while (rest.length > PIECE_MAX) {
-      const window = rest.slice(0, PIECE_MAX + 1);
+    while (rest.length > limit) {
+      const window = rest.slice(0, limit + 1);
       // The longest sentence end that fits, so the cut falls where the voice
       // would pause anyway; then a comma; then a space.
       let cut = -1;
@@ -650,14 +671,14 @@
       let found;
       while ((found = ends.exec(window)) !== null) {
         const end = found.index + found[0].length;
-        if (end >= PIECE_MIN && end <= PIECE_MAX) cut = end;
+        if (end >= PIECE_MIN && end <= limit) cut = end;
       }
       if (cut < 0) {
         const comma = Math.max(window.lastIndexOf(", "), window.lastIndexOf("; "));
         if (comma >= PIECE_MIN) cut = comma + 2;
       }
       if (cut < 0) cut = window.lastIndexOf(" ");
-      if (cut < PIECE_MIN) cut = PIECE_MAX;
+      if (cut < PIECE_MIN) cut = limit;
       out.push(rest.slice(0, cut).trim());
       rest = rest.slice(cut).trim();
     }
@@ -1109,7 +1130,7 @@
     stop();
 
     const state = {
-      parts: pieces(text),
+      parts: piecesWith(text),
       index: 0,
       player: null,
       dead: false,
