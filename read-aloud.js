@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.15.0
+// @version 2.15.1
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,11 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.15.1: a message that already fits in one piece stays in one piece. 2.15.0
+// split anything over 90 characters into a short first piece and a remainder,
+// which gave a 100-character message two calls and a join where one call was
+// enough.
 //
 // 2.15.0: the first piece of a message is kept to 90 characters. The provider
 // takes much longer on a long clip than on a short one: measured on the live
@@ -651,6 +656,9 @@
 
   function piecesWith(text) {
     const whole = String(text || "").trim();
+    // One piece already: leave it alone. Splitting a short message adds a call
+    // and a join without making the first word any sooner.
+    if (whole.length <= PIECE_MAX) return pieces(whole);
     const head = pieces(whole, FIRST_PIECE_MAX);
     if (head.length < 2) return head;
     const first = head[0];
