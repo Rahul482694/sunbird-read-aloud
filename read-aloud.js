@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.15.1
+// @version 2.15.2
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,12 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.15.2: a relay that stumbles no longer takes Ava away for half an hour. Any
+// failed answer from the relay used to rest the voice for the full 30 minutes,
+// so one 502, one restart of his server, one slow provider call and every read
+// for the next half hour came out in Google's voice. A 5xx or a network failure
+// now rests it for a minute; only a real refusal (401/403) keeps the long rest.
 //
 // 2.15.1: a message that already fits in one piece stays in one piece. 2.15.0
 // split anything over 90 characters into a short first piece and a remainder,
@@ -101,6 +107,15 @@
   // How long a refusal is honoured before that host is tried again.
   const REFUSED_MS = 30 * 60 * 1000;
   const GOOD_MS = 10 * 60 * 1000;
+  // A server error or a dropped connection is not a refusal: the voice is
+  // rested briefly, not for half an hour.
+  const STUMBLE_MS = 60 * 1000;
+
+  function restFor(status) {
+    if (status === 401 || status === 403) return REFUSED_MS;
+    if (!status || status >= 500) return STUMBLE_MS;
+    return 5 * 60 * 1000;
+  }
   const CACHE_LIMIT = 60;
 
   // Only the languages with a voice of their own behind them. English has
@@ -781,7 +796,7 @@
         // Remembered against the voice, which is the key the check at the top
         // reads. It used to be saved as "relay", so a failing voice was never
         // actually rested.
-        remember(key, false, REFUSED_MS);
+        remember(key, false, restFor(reply.status));
         throw refused(reply.status);
       }
       const bytes = reply.bytes ? reply.bytes() : null;
@@ -953,11 +968,13 @@
         last = name + ": " + reason(err);
         const status = err.status;
         if (status && status !== 429) {
-          remember(name, false, status === 403 ? REFUSED_MS : 5 * 60 * 1000);
+          remember(name, false, restFor(status));
         }
         const next = usable[i + 1];
+        const rest = restFor(status);
         tellOnce(name + "|" + describe(err), sourceName(name) + " " + describe(err) +
           " after " + (Date.now() - attemptAt) + " ms at " + whereFor(name, part) +
+          ", resting it " + Math.round(rest / 1000) + " s" +
           (next ? ", moving to " + sourceName(next) : ", no source left"));
       }
     }
