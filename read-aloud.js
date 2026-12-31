@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.15.2
+// @version 2.15.3
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,12 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.15.3: a stumble at the relay gets one quiet retry before the voice changes.
+// The chain used to jump straight to Google's voice on any 5xx, so a single bad
+// moment - a restart, a provider hiccup - was heard as the wrong voice, which is
+// the thing he notices most. It now waits 900 ms and asks the relay once more;
+// only a second failure moves on.
 //
 // 2.15.2: a relay that stumbles no longer takes Ava away for half an hour. Any
 // failed answer from the relay used to rest the voice for the full 30 minutes,
@@ -782,6 +788,7 @@
     if (status(key) === "refused") throw new Error("voice resting");
     const url = relayUrl(part);
     const started = Date.now();
+    let stumbled = false;
     for (let tries = 0; tries < 4; tries += 1) {
       const reply = await phoenix.fetch(url + "&prep=1");
       if (reply.status === 429) {
@@ -793,6 +800,15 @@
         continue;
       }
       if (!reply.ok) {
+        // A server error is a stumble, not a refusal: ask once more before the
+        // voice changes, so a restart is heard as a short pause and not as
+        // Google's voice.
+        if (reply.status >= 500 && !stumbled) {
+          stumbled = true;
+          log("relay stumbled, HTTP " + reply.status + ", asking it once more in 900 ms before changing voice");
+          await phoenix.sleep(900);
+          continue;
+        }
         // Remembered against the voice, which is the key the check at the top
         // reads. It used to be saved as "relay", so a failing voice was never
         // actually rested.
