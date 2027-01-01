@@ -74,7 +74,7 @@
   // part of it is sent anywhere, and the page works offline.
   const params = new URLSearchParams(location.hash.slice(1));
   const encoded = params.get("t") || "";
-  const language = params.get("l") || "en";
+  let language = params.get("l") || "en";
 
   const textNode = document.getElementById("text");
   const statusNode = document.getElementById("status");
@@ -105,6 +105,20 @@
   let started = false;
   let finishedChunks = 0;
   let waitingForGesture = false;
+  let runId = 0;
+  let tapTimer = null;
+  let speakTimer = null;
+
+  function clearTimers() {
+    if (tapTimer !== null) {
+      clearTimeout(tapTimer);
+      tapTimer = null;
+    }
+    if (speakTimer !== null) {
+      clearTimeout(speakTimer);
+      speakTimer = null;
+    }
+  }
 
   // A long message is spoken as a queue of sentences: one utterance of several
   // thousand characters stalls on some Android engines.
@@ -114,7 +128,7 @@
     while (rest.length > 220) {
       const window = rest.slice(0, 221);
       let cut = -1;
-      for (const pattern of [/[.!?…]["')\]]?\s/g, /[,;:]\s/g, /\s/g]) {
+      for (const pattern of [/[.!?\u0964…]["')\]]?\s/g, /[,;:]\s/g, /\s/g]) {
         let match;
         let last = -1;
         pattern.lastIndex = 0;
@@ -153,6 +167,9 @@
       return;
     }
 
+    runId += 1;
+    const myRun = runId;
+    clearTimers();
     synth.cancel();
     started = false;
     finishedChunks = 0;
@@ -162,45 +179,58 @@
     const picked = pickVoice();
     chunks = split(text);
 
-    chunks.forEach((chunk, index) => {
-      const utterance = new SpeechSynthesisUtterance(chunk);
-      utterance.lang = language;
-      if (picked.voice) utterance.voice = picked.voice;
-      utterance.onstart = () => {
-        started = true;
-        waitingForGesture = false;
-        playButton.classList.remove("waiting");
-        playButton.textContent = "▶ Reading…";
-        say(picked.note + "Reading " + (index + 1) + " of " + chunks.length + "…");
-      };
-      utterance.onend = () => {
-        finishedChunks += 1;
-        if (finishedChunks >= chunks.length) {
-          playButton.textContent = "▶ Play again";
-          say("Done. " + picked.note);
-        }
-      };
-      utterance.onerror = (event) => {
-        const name = event && event.error ? event.error : "unknown";
-        if (name === "not-allowed" || name === "interrupted") {
-          askForTap(picked.note);
-        } else {
-          say("The phone's speech engine refused: " + name + ". " + picked.note, "bad");
-          playButton.textContent = "▶ Try again";
-        }
-      };
-      synth.speak(utterance);
-    });
+    // Brief pause after cancel() avoids a Chromium/Android WebView quirk where
+    // an utterance queued in the same tick can be dropped silently.
+    speakTimer = setTimeout(() => {
+      speakTimer = null;
+      if (myRun !== runId) return;
 
-    // Chrome blocks speech that no tap asked for, so if nothing has started by
-    // now, ask for one. This is the normal path when Discord opens the page.
-    setTimeout(() => {
-      if (!started && synth.speaking === false) askForTap(picked.note);
-    }, 900);
+      chunks.forEach((chunk, index) => {
+        const utterance = new SpeechSynthesisUtterance(chunk);
+        utterance.lang = language;
+        if (picked.voice) utterance.voice = picked.voice;
+        utterance.onstart = () => {
+          if (myRun !== runId) return;
+          started = true;
+          waitingForGesture = false;
+          playButton.classList.remove("waiting");
+          playButton.textContent = "▶ Reading…";
+          say(picked.note + "Reading " + (index + 1) + " of " + chunks.length + "…");
+        };
+        utterance.onend = () => {
+          if (myRun !== runId) return;
+          finishedChunks += 1;
+          if (finishedChunks >= chunks.length) {
+            playButton.textContent = "▶ Play again";
+            say("Done. " + picked.note);
+          }
+        };
+        utterance.onerror = (event) => {
+          if (myRun !== runId) return;
+          const name = event && event.error ? event.error : "unknown";
+          if (name === "canceled") return;
+          if (name === "not-allowed" || name === "interrupted") {
+            askForTap(picked.note, myRun);
+          } else {
+            say("The phone's speech engine refused: " + name + ". " + picked.note, "bad");
+            playButton.textContent = "▶ Try again";
+          }
+        };
+        synth.speak(utterance);
+      });
+
+      // Chrome blocks speech that no tap asked for, so if nothing has started by
+      // now, ask for one. This is the normal path when Discord opens the page.
+      tapTimer = setTimeout(() => {
+        tapTimer = null;
+        if (myRun !== runId) return;
+        if (!started && synth.speaking === false) askForTap(picked.note, myRun);
+      }, 900);
+    }, 50);
   }
 
-  function askForTap(note) {
-    if (started) return;
+  function askForTap(note, myRun) {
+    if (myRun !== runId || started) return;
     waitingForGesture = true;
     playButton.classList.add("waiting");
     playButton.textContent = "▶ Tap to read aloud";
@@ -208,15 +238,16 @@
   }
 
   playButton.addEventListener("click", () => {
-    synth.cancel();
     speak();
   });
   document.getElementById("again").addEventListener("click", () => {
-    synth.cancel();
     speak();
   });
   document.getElementById("stop").addEventListener("click", () => {
-    synth.cancel();
+    runId += 1;
+    clearTimers();
+    if (synth) synth.cancel();
+    waitingForGesture = false;
     playButton.classList.remove("waiting");
     playButton.textContent = "▶ Play";
     say("Stopped.");
@@ -227,12 +258,15 @@
   window.addEventListener("hashchange", () => {
     const next = new URLSearchParams(location.hash.slice(1));
     const raw = next.get("t") || "";
+    language = next.get("l") || "en";
     try {
       text = raw ? decodeBase64(raw) : "";
     } catch (err) {
       text = "";
     }
     textNode.textContent = text.length > 400 ? text.slice(0, 400) + "…" : text;
+    runId += 1;
+    clearTimers();
     if (synth) synth.cancel();
     started = false;
     speak();

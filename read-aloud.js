@@ -1,5 +1,5 @@
 // @description Reads a message aloud from its long-press menu
-// @version 2.15.3
+// @version 2.16.0
 // @author Rahul482694
 // @permissions hooks http gateway
 // @platform android
@@ -14,6 +14,23 @@
 // The first voice is Edge's Ava, fetched through the relay on his own site;
 // then Google's translate voice; then soundoftext, for when Google throttles
 // the phone's address (it did: HTTP 429); then the browser as a last resort.
+//
+// 2.16.0: reliability and latency fixes:
+//   - cancelAsks() rejects waiting promises and clears inflight synchronously,
+//     fixing the silent hang after Stop or tapping a new message.
+//   - resting keys now use freeapi:<voice> consistently so one failing voice
+//     never disables every other Edge voice, and startup warmup is skipped
+//     when Ava is off or Hindi is selected (and never rests a voice on failure).
+//   - manual reads prefetch pieces 1..3 alongside piece 0 to fill all four
+//     relay slots immediately instead of waiting for piece 0 to finish first.
+//   - auto-read skips coalescing for already cached or in-flight messages, and
+//     calls nudge() directly when playback finishes instead of waiting 250 ms.
+//   - Google keeps full 190-char first chunks, remembers "good" for 30 min,
+//     and soundoftext polls every 300 ms instead of 600 ms.
+//   - fixes final-try 5xx reporting, single retry on thrown network errors,
+//     auto-read browser guard, per-piece errors, soundoftext cancellation,
+//     map eviction (cachePath/speechMs), unload cleanup, ellipsis collapsing,
+//     and dead code/setting description mismatches.
 //
 // 2.15.3: a stumble at the relay gets one quiet retry before the voice changes.
 // The chain used to jump straight to Google's voice on any 5xx, so a single bad
@@ -91,7 +108,6 @@
 //     by its text, so a second press on the same message is instant.
 
 (() => {
-  const CHUNK = 180;
   // The mp3s end with about half a second of near-silence after the last word,
   // so the player is left running that long instead of being torn down on the
   // final "finished", which is what made the ending sound cut off.
@@ -113,6 +129,7 @@
   // How long a refusal is honoured before that host is tried again.
   const REFUSED_MS = 30 * 60 * 1000;
   const GOOD_MS = 10 * 60 * 1000;
+  const GOOGLE_GOOD_MS = 30 * 60 * 1000;
   // A server error or a dropped connection is not a refusal: the voice is
   // rested briefly, not for half an hour.
   const STUMBLE_MS = 60 * 1000;
@@ -183,7 +200,7 @@
     voiceEdge: {
       type: "select",
       title: "Voice",
-      description: "Automatic picks by the message: Hindi reads with Google's Hindi voice, English reads with Ava. Pick a voice here to use it for everything instead",
+      description: "Automatic follows the Language setting: Hindi reads with Google's Hindi voice, English reads with Ava. Pick a voice here to use it for everything instead",
       options: EDGE_VOICES,
       default: "auto",
     },
@@ -227,16 +244,12 @@
   }
 
   let speaking = null;
-  let generation = 0;
 
   // Auto-read, kept beside the press path rather than inside it: a press calls
   // read() exactly as 2.2.0 does, and a watcher starts the next automatic read
   // only once nothing is speaking.
   let autoQueue = [];
   const readIds = new Set();
-  // The relay makes one thing at a time and answers 429 to anything that
-  // overlaps, so audio is asked for through one queue: the next piece is
-  // requested while the current one plays, never at the same moment as it.
   // Up to four pieces are asked for at the same moment: the relay holds six
   // requests per client and talks to the voice service four at a time, so four
   // is the last slot without queueing inside the relay. Measured on the live
@@ -247,20 +260,31 @@
   const askWaiters = [];
   function serial(task) {
     return new Promise((resolve, reject) => {
-      const run = () => {
-        asking += 1;
-        const done = () => {
-          asking -= 1;
-          const next = askWaiters.shift();
-          if (next) next();
-        };
-        Promise.resolve().then(task).then(
-          (value) => { done(); resolve(value); },
-          (err) => { done(); reject(err); }
-        );
+      if (!alive) {
+        reject(new Error("cancelled"));
+        return;
+      }
+      const waiter = {
+        reject,
+        run: () => {
+          if (!alive) {
+            reject(new Error("cancelled"));
+            return;
+          }
+          asking += 1;
+          const done = () => {
+            asking -= 1;
+            const next = askWaiters.shift();
+            if (next) next.run();
+          };
+          Promise.resolve().then(task).then(
+            (value) => { done(); resolve(value); },
+            (err) => { done(); reject(err); }
+          );
+        },
       };
-      if (asking < ASK_AT_ONCE) run();
-      else askWaiters.push(run);
+      if (asking < ASK_AT_ONCE) waiter.run();
+      else askWaiters.push(waiter);
     });
   }
   // How many sentences ahead of playback are kept made. The relay is serial,
@@ -272,28 +296,33 @@
   // short enough that a channel change still cuts it promptly.
   const COALESCE_MAX = 3;
   const inflight = new Map();
-  // Why the last piece could not be made, so the toast can say it.
+  // Why the last piece could not be made, as a fallback when no piece error is set.
   let lastAskError = "";
 
   // One request per sentence, through the serial queue, shared by the player
   // and the prefetcher, so the same sentence is never asked for twice.
-  function ensureAudio(part, state, priority) {
-    const known = cache.get(pieceKey(part));
+  function ensureAudio(part, state, priority, index) {
+    const key = pieceKey(part);
+    const known = cache.get(key);
     if (known) return Promise.resolve(known);
-    if (inflight.has(pieceKey(part))) return inflight.get(pieceKey(part));
+    if (inflight.has(key)) return inflight.get(key);
     const holder = state || { path: speaking ? speaking.path : null };
     const start = () => resolveUrl(part, holder, true);
     const done = (priority ? start() : serial(start))
       .catch((err) => {
-        warn("piece: " + reason(err));
-        lastAskError = reason(err);
+        const msg = reason(err);
+        if (msg !== "cancelled") {
+          warn("piece: " + msg);
+          lastAskError = msg;
+          if (state && state.errors && index !== undefined) state.errors[index] = msg;
+        }
         return null;
       })
       .then((url) => {
-        inflight.delete(pieceKey(part));
+        if (inflight.get(key) === done) inflight.delete(key);
         return url;
       });
-    inflight.set(pieceKey(part), done);
+    inflight.set(key, done);
     return done;
   }
 
@@ -302,7 +331,7 @@
     state.asked[index] = Date.now();
     // The piece he is waiting for goes out at once, not behind the prefetched
     // pieces already in the queue: on a press that wait could be 5 s.
-    state.urls[index] = ensureAudio(state.parts[index], state, index === 0);
+    state.urls[index] = ensureAudio(state.parts[index], state, index === 0, index);
     return state.urls[index];
   }
 
@@ -389,6 +418,17 @@
     }
   }
 
+  function isWarm(message) {
+    const body = spoken(message);
+    if (!body) return false;
+    const parts = piecesWith((lead(message) + body).trim());
+    for (let i = 0; i < parts.length; i += 1) {
+      const key = pieceKey(parts[i]);
+      if (cache.has(key) || inflight.has(key)) return true;
+    }
+    return false;
+  }
+
   function nudge() {
     if (speaking || !autoQueue.length) return;
     if (!stillOpen(autoQueue[0])) {
@@ -400,13 +440,15 @@
     // With a backlog, up to three waiting messages go in one request: one
     // provider call costs the same whatever its length, so three short lines
     // read as one clip cost one synthesis instead of three. A lone message is
-    // never held back waiting for company.
+    // never held back waiting for company, and messages already prefetched or
+    // cached are played as-is instead of throwing away that work.
     let chosen = next;
-    if (autoQueue.length) {
+    if (autoQueue.length && !isWarm(next)) {
       const said = [(lead(next) + spoken(next)).trim()];
       const ids = [next.id];
       while (ids.length < COALESCE_MAX && autoQueue.length) {
         const more = autoQueue[0];
+        if (isWarm(more)) break;
         const text = (lead(more) + spoken(more)).trim();
         if (!text) {
           autoQueue.shift();
@@ -432,10 +474,10 @@
 
   // One tiny request when the plugin loads, through the same queue as a read:
   // it primes the relay's connection to the voice provider and its cache, and
-  // it is skipped if a read has already started, so it can never collide.
+  // it is skipped if Ava is off, Hindi is first, or a read has already started.
   phoenix.sleep(1500).then(() => {
-    if (started || !alive) return;
-    serial(() => askFreeapi("Okay.")).catch(() => {});
+    if (started || !alive || settings.useEdge === false || orderFor()[0] !== "freeapi") return;
+    serial(() => askFreeapi("Okay.", true)).catch(() => {});
   });
 
   (async () => {
@@ -461,19 +503,21 @@
     }
   }
 
-  // A stop drops the requests still waiting for a slot, so nothing he stopped
-  // goes out afterwards.
+  // A stop drops the requests still waiting for a slot, rejecting them and
+  // clearing inflight synchronously so nothing ever hangs on a dead promise.
   function cancelAsks() {
-    const dropped = askWaiters.length;
-    askWaiters.length = 0;
-    if (dropped) log("dropped " + dropped + " waiting voice requests");
+    const waiters = askWaiters.splice(0, askWaiters.length);
+    for (let i = 0; i < waiters.length; i += 1) {
+      waiters[i].reject(new Error("cancelled"));
+    }
+    inflight.clear();
+    if (waiters.length) log("dropped " + waiters.length + " waiting voice requests");
   }
 
   function hardStop(reason) {
     const had = speaking !== null || autoQueue.length > 0;
     autoQueue = [];
     cancelAsks();
-    inflight.clear();
     stop();
     if (had) log("stopped at once: " + reason + ", queue dropped");
   }
@@ -615,10 +659,25 @@
     save();
   }
 
+  function keyFor(name) {
+    return name === "freeapi" ? "freeapi:" + edgeVoice() : name;
+  }
+
+  function rememberSpeechMs(part, ms) {
+    const key = pieceKey(part);
+    speechMs.set(key, ms);
+    while (speechMs.size > CACHE_LIMIT * 2) speechMs.delete(speechMs.keys().next().value);
+  }
+
   function remember_url(part, url, from) {
-    cache.set(pieceKey(part), url);
-    if (from) cachePath.set(pieceKey(part), from);
-    while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+    const key = pieceKey(part);
+    cache.set(key, url);
+    if (from) cachePath.set(key, from);
+    while (cache.size > CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      cache.delete(oldest);
+      cachePath.delete(oldest);
+    }
   }
 
   // The message as something worth saying out loud: no markdown, no mentions,
@@ -633,13 +692,12 @@
       .replace(/<@[!&]?\d+>/g, " someone ")
       .replace(/<#\d+>/g, " a channel ")
       .replace(/<t:\d+(?::[tTdDfFR])?>/g, " a time ")
-      .replace(/<:\w+:\d+>/g, "")
       .replace(/https?:\/\/\S+/g, " a link ")
       .replace(/[\\*_~|]/g, "")
       .replace(/^>+\s?/gm, "")
       .replace(/[ \t]+/g, " ")
       .replace(/\s*\n\s*/g, ". ")
-      .replace(/\.\s*\./g, ".")
+      .replace(/\.(\s*\.)+/g, ".")
       .replace(/\s+/g, " ")
       .trim();
 
@@ -677,9 +735,9 @@
 
   function piecesWith(text) {
     const whole = String(text || "").trim();
-    // One piece already: leave it alone. Splitting a short message adds a call
-    // and a join without making the first word any sooner.
-    if (whole.length <= PIECE_MAX) return pieces(whole);
+    // One piece already, or Google is first (fast start without the relay's
+    // 8-12 s long-clip penalty): leave the full piece size alone.
+    if (whole.length <= PIECE_MAX || orderFor()[0] !== "freeapi") return pieces(whole);
     const head = pieces(whole, FIRST_PIECE_MAX);
     if (head.length < 2) return head;
     const first = head[0];
@@ -782,7 +840,7 @@
   // while it was being made, and was torn down before the first byte arrived.
   // So the audio is asked for here, and the player's own request comes back out
   // of the relay's cache.
-  async function askFreeapi(part) {
+  async function askFreeapi(part, warmup) {
     const voice = edgeVoice();
     const key = "freeapi:" + voice;
     if (status(key) === "refused") throw new Error("voice resting");
@@ -790,7 +848,19 @@
     const started = Date.now();
     let stumbled = false;
     for (let tries = 0; tries < 4; tries += 1) {
-      const reply = await phoenix.fetch(url + "&prep=1");
+      let reply;
+      try {
+        reply = await phoenix.fetch(url + "&prep=1");
+      } catch (err) {
+        if (!stumbled && tries < 3) {
+          stumbled = true;
+          log("relay network error (" + reason(err) + "), asking it once more in 600 ms before changing voice");
+          await phoenix.sleep(600);
+          continue;
+        }
+        if (!warmup) remember(key, false, STUMBLE_MS);
+        throw err;
+      }
       if (reply.status === 429) {
         // The relay makes one thing at a time and says "slow down" to a second
         // request. That is not a refusal, and the voice must not change because
@@ -802,17 +872,15 @@
       if (!reply.ok) {
         // A server error is a stumble, not a refusal: ask once more before the
         // voice changes, so a restart is heard as a short pause and not as
-        // Google's voice.
-        if (reply.status >= 500 && !stumbled) {
+        // Google's voice. On the last try, rest and report the real status.
+        if (reply.status >= 500 && !stumbled && tries < 3) {
           stumbled = true;
           log("relay stumbled, HTTP " + reply.status + ", asking it once more in 900 ms before changing voice");
           await phoenix.sleep(900);
           continue;
         }
-        // Remembered against the voice, which is the key the check at the top
-        // reads. It used to be saved as "relay", so a failing voice was never
-        // actually rested.
-        remember(key, false, restFor(reply.status));
+        // Remembered against the voice, which is the key resolveUrl checks too.
+        if (!warmup) remember(key, false, restFor(reply.status));
         throw refused(reply.status);
       }
       const bytes = reply.bytes ? reply.bytes() : null;
@@ -830,15 +898,15 @@
         }
         if (info && info.bytes) {
           if (info.bytes < 512) throw new Error("only " + info.bytes + " bytes");
-          if (info.ms) speechMs.set(pieceKey(part), info.ms);
-          remember("relay", true, 24 * 60 * 60 * 1000);
+          if (info.ms) rememberSpeechMs(part, info.ms);
+          remember(key, true, GOOD_MS);
           log("audio ready in " + (Date.now() - started) + " ms, " + info.bytes +
             " bytes, " + (info.ms || 0) + " ms of speech");
           return url;
         }
       }
       if (size < 512) throw new Error("only " + size + " bytes");
-      remember("relay", true, 24 * 60 * 60 * 1000);
+      remember(key, true, GOOD_MS);
       log("audio ready in " + (Date.now() - started) + " ms, " + size + " bytes");
       return url;
     }
@@ -887,8 +955,8 @@
     const answer = made.json();
     const id = answer && answer.id;
     if (!id) throw new Error("no id back");
-    for (let tries = 0; tries < 8; tries += 1) {
-      await phoenix.sleep(tries === 0 ? 600 : 400);
+    for (let tries = 0; tries < 10; tries += 1) {
+      await phoenix.sleep(300);
       if (cancel && cancel.cancelled) throw new Error("cancelled");
       const reply = await phoenix.fetch("https://api.soundoftext.com/sounds/" + id);
       if (!reply.ok) throw refused(reply.status);
@@ -914,14 +982,15 @@
     const order = state.path
       ? [state.path].concat(chain.filter((name) => name !== state.path))
       : chain;
-    const usable = order.filter((name) => status(name) !== "refused");
-    const skipped = order.filter((name) => status(name) === "refused");
+    const usable = order.filter((name) => status(keyFor(name)) !== "refused");
+    const skipped = order.filter((name) => status(keyFor(name)) === "refused");
     if (skipped.length) log("skipping " + skipped.join(", ") + " (refused recently)");
 
     let last = "";
     for (let i = 0; i < usable.length; i += 1) {
       const name = usable[i];
-      const good = status(name) === "good";
+      const memKey = keyFor(name);
+      const good = status(memKey) === "good";
       const attemptAt = Date.now();
       let settled = false;
       log("trying " + sourceName(name) + " (" + voiceOf(name) + ") at " + whereFor(name, part) +
@@ -936,7 +1005,7 @@
         let url;
         if (name === "freeapi") {
           url = await askFreeapi(part);
-          remember("freeapi", true, GOOD_MS);
+          remember(memKey, true, GOOD_MS);
         } else if (name === "google") {
           if (good || !first) {
             // Known to work, or a later piece on a path already proven: no check.
@@ -952,13 +1021,13 @@
             if (fallback) fallback.catch(() => {});
             try {
               url = await askGoogle(part, true);
-              remember("google", true, GOOD_MS);
+              remember("google", true, GOOGLE_GOOD_MS);
               // The fallback that was warming up is no longer needed.
               cancel.cancelled = true;
               if (fallback) fallback.catch(() => {});
             } catch (err) {
-              const status = err.status;
-              remember("google", false, status === 429 || status === 403 ? REFUSED_MS : 5 * 60 * 1000);
+              const code = err.status;
+              remember("google", false, code === 429 || code === 403 ? REFUSED_MS : restFor(code));
               if (fallback) {
                 url = await fallback;
                 remember("soundoftext", true, GOOD_MS);
@@ -970,7 +1039,12 @@
             }
           }
         } else {
-          url = await askSoundOfText(part);
+          const cancel = {
+            get cancelled() {
+              return Boolean(state && state.dead) || !alive;
+            },
+          };
+          url = await askSoundOfText(part, cancel);
           remember("soundoftext", true, GOOD_MS);
         }
         settled = true;
@@ -982,16 +1056,20 @@
       } catch (err) {
         settled = true;
         last = name + ": " + reason(err);
-        const status = err.status;
-        if (status && status !== 429) {
-          remember(name, false, restFor(status));
+        const code = err.status;
+        let rest = restFor(code);
+        if (name === "google") {
+          rest = code === 429 || code === 403 ? REFUSED_MS : restFor(code);
+        } else if (name !== "freeapi" && code && code !== 429) {
+          remember(memKey, false, rest);
         }
         const next = usable[i + 1];
-        const rest = restFor(status);
+        const restNote = reason(err) === "voice resting"
+          ? ", already resting"
+          : ", resting it " + Math.round(rest / 1000) + " s";
         tellOnce(name + "|" + describe(err), sourceName(name) + " " + describe(err) +
           " after " + (Date.now() - attemptAt) + " ms at " + whereFor(name, part) +
-          ", resting it " + Math.round(rest / 1000) + " s" +
-          (next ? ", moving to " + sourceName(next) : ", no source left"));
+          restNote + (next ? ", moving to " + sourceName(next) : ", no source left"));
       }
     }
     tellOnce("giveup|" + last, "no source left, giving up: " + (last || "nothing answered"));
@@ -1028,6 +1106,7 @@
     state.dead = true;
     unmount(state);
     if (state.tap) log("finished after " + (Date.now() - state.tap) + " ms");
+    nudge();
   }
 
   function advance(state, from) {
@@ -1055,6 +1134,7 @@
       speaking = null;
       unmount(state);
       if (state.tap) log("finished after " + (Date.now() - state.tap) + " ms");
+      nudge();
     });
   }
 
@@ -1071,7 +1151,10 @@
     let url;
     try {
       url = await state.urls[state.index];
-      if (!url) throw new Error(lastAskError || "no audio for this piece");
+      if (!url) {
+        const errText = (state.errors && state.errors[state.index]) || lastAskError || "no audio for this piece";
+        throw new Error(errText);
+      }
     } catch (err) {
       warn("no voice for piece " + piece + ": " + reason(err));
       finish(state);
@@ -1109,7 +1192,7 @@
     } catch (err) {
       warn("player could not start at " + where(url) + ": " + describe(err));
       finish(state);
-      openInBrowser(url);
+      if (!state.auto) openInBrowser(url);
       return;
     }
 
@@ -1176,6 +1259,7 @@
       player: null,
       dead: false,
       urls: [],
+      errors: [],
       path: null,
       tap: tap,
       asked: [],
@@ -1184,9 +1268,14 @@
     };
     speaking = state;
 
-    // The first piece starts now; the rest follow as soon as it is playing.
+    // Start piece 0 immediately, and fill the remaining concurrent slots with
+    // pieces 1..3 so later pieces are ready with no gap when piece 0 ends.
     started = true;
     askPiece(state, 0);
+    const warmLimit = Math.min(state.parts.length, ASK_AT_ONCE);
+    for (let i = 1; i < warmLimit; i += 1) {
+      askPiece(state, i);
+    }
     await play(state);
   }
 
@@ -1258,6 +1347,7 @@
   phoenix.onUnload(() => {
     alive = false;
     autoQueue = [];
+    cancelAsks();
     stop();
     try {
       if (removeGateway) removeGateway();
